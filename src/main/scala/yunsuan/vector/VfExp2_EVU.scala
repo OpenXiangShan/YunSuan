@@ -6,6 +6,57 @@ import yunsuan.VfexpType
 import yunsuan.util._
 import yunsuan.vector.VectorConvert.RoundingModle._
 
+// Software-only table generation, shared by all elaborated slices.
+private object EvuExp2HalfLines {
+  val xBits = 8
+  val slopeBits = 9
+  val scaleBits = 14
+  private val fmt = VfExp2Tables.fp16
+  private val localBits = fmt.tFracBits - fmt.segmentBits
+  private val prefixFracBits = fmt.fracWidth + 1 // fraction and guard
+  private val cut = fmt.coeffFracBits + fmt.tFracBits - 1 - prefixFracBits
+  private val scale = 1L << scaleBits
+  private val length = 1 << xBits
+  require(fmt.tFracBits == 17 && fmt.coeffFracBits == 20 && localBits == 10 && fmt.fracWidth == 10)
+
+  final case class Line(slope: Int, base: Int)
+  val rows: Seq[Line] = fmt.coeffs.zipWithIndex.flatMap { case ((a, b, c), segment) =>
+    (0 until (1 << (localBits - xBits))).map { part =>
+      val raw = Array.tabulate(length) { x =>
+        val t = part * length + x
+        val h = (((a.toLong * t) >> fmt.tFracBits) + b) >> 1
+        val value = (c.toLong << (fmt.tFracBits - 1)) + h * t
+        require(((value & ((1L << cut) - 1)) != 0) == (segment != 0 || t != 0),
+          s"FP16 sticky mismatch in segment $segment at $t")
+        value
+      }
+      val prefix = raw.map(_ >> cut)
+      // For each x, floor((base + m*x)/scale) == prefix(x) gives an interval
+      // for base. A nonempty intersection proves the line for all 256 x's.
+      val denom = (length - 1).toLong << cut
+      val nearest = (((raw.last - raw.head) * scale + denom / 2) / denom).toInt
+      val slopes = (0 until (1 << slopeBits)).sortBy(m => math.abs(m - nearest))
+      slopes.iterator.map { m =>
+        var lo = Long.MinValue
+        var hi = Long.MaxValue
+        var x = 0
+        while (x < length && lo <= hi) {
+          val lower = prefix(x) * scale - m * x
+          lo = math.max(lo, lower)
+          hi = math.min(hi, lower + scale - 1)
+          x += 1
+        }
+        (m, lo, hi)
+      }.collectFirst { case (m, lo, hi) if lo <= hi =>
+        // The leading one is implicit; restore it after adding the product.
+        val base = lo - (scale << prefixFracBits)
+        require(base >= 0 && base < (scale << prefixFracBits))
+        Line(m, base.toInt)
+      }.getOrElse(throw new IllegalArgumentException(s"No exact FP16 line for segment $segment part $part"))
+    }
+  }
+}
+
 /** EVU EXP2: four FP16 lanes or two FP32 lanes per cycle in a 64-bit slice. */
 class VfExp2_EVU(width: Int = 64) extends Module {
   require(width == 64)
@@ -92,7 +143,7 @@ class VfExp2_EVU(width: Int = 64) extends Module {
   private def computeS1ForFmt(
       src: UInt,
       fmt: VfExp2Format,
-      coeffA: Vec[UInt]
+      coeffA: Option[Vec[UInt]]
   ): (UInt, Bool, SInt, UInt, UInt, UInt) = {
     val exp = src(fmt.fracWidth + fmt.expWidth - 1, fmt.fracWidth)
     val frac = src(fmt.fracWidth - 1, 0)
@@ -194,16 +245,6 @@ class VfExp2_EVU(width: Int = 64) extends Module {
     val segIdx = Mux(sign.asBool, negSegIdx, posSegIdx)
     val localT = Mux(sign.asBool, negLocalT, posLocalT)
 
-    // At an exact segment boundary localT is zero, so A is multiplied by
-    // zero and its index is irrelevant. roundedNegativeWrap also implies a
-    // zero posSegIdx. Therefore the A address is simply sign-controlled bit
-    // inversion; the exact segIdx above is retained for later B/C lookups.
-    // Keep the sign-controlled inversion as an explicit narrow node before
-    // Vec indexing. Older Verilator versions widen an XOR that is inlined into
-    // a packed-array index; dontTouch preserves this width boundary.
-    val coeffASegIdx = Mux(sign.asBool, (~posSegIdx).asUInt, posSegIdx)
-    dontTouch(coeffASegIdx)
-
     val specialKind = WireDefault(spNone)
     when(isSNaN) {
       specialKind := spSNaN
@@ -220,7 +261,18 @@ class VfExp2_EVU(width: Int = 64) extends Module {
     // Only A is consumed in the following multiplier stage. B and C are
     // looked up later from the pipelined segment index, removing two ROM
     // selection cones from the input-to-S1 paths.
-    val selectedCoeffA = coeffA(coeffASegIdx)
+    val selectedCoeffA = coeffA.map { table =>
+      // At an exact segment boundary localT is zero, so A is multiplied by
+      // zero and its index is irrelevant. roundedNegativeWrap also implies a
+      // zero posSegIdx. Therefore the A address is simply sign-controlled bit
+      // inversion; the exact segIdx above is retained for later B/C lookups.
+      // Keep the sign-controlled inversion as an explicit narrow node before
+      // Vec indexing. Older Verilator versions widen an XOR that is inlined into
+      // a packed-array index; dontTouch preserves this width boundary.
+      val coeffASegIdx = Mux(sign.asBool, (~posSegIdx).asUInt, posSegIdx)
+      dontTouch(coeffASegIdx)
+      table(coeffASegIdx)
+    }.getOrElse(0.U)
 
     (specialKind,
       hasFracExact,
@@ -256,6 +308,30 @@ class VfExp2_EVU(width: Int = 64) extends Module {
 
   private val halfA = VecInit(half.coeffs.map(_._1.U))
   private val singleA = VecInit(single.coeffs.map(_._1.U))
+
+  // Pure FP16 lanes only. Split the base lookup across stages so that a
+  // full-width intercept does not have to follow x through the pipeline.
+  private def halfLinePrefix(local: UInt, segment: UInt): (UInt, Bool) = {
+    import EvuExp2HalfLines._
+    val address1 = RegEnable(Cat(segment, local(local.getWidth - 1, xBits)), issue)
+    val x1 = RegEnable(local(xBits - 1, 0), issue)
+    val address2 = RegEnable(address1, enable(1))
+    val x2 = RegEnable(x1, enable(1))
+    val slope2 = RegEnable(VecInit(rows.map(_.slope.U(slopeBits.W)))(address1), enable(1))
+    val sticky2 = RegEnable(address1.orR || x1.orR, enable(1))
+
+    val address3 = RegEnable(address2, enable(2))
+    val lowMask = (1 << scaleBits) - 1
+    val baseLow3 = RegEnable(VecInit(rows.map(r => (r.base & lowMask).U(scaleBits.W)))(address2), enable(2))
+    val product3 = RegEnable(slope2 * x2, enable(2))
+    val sticky3 = RegEnable(sticky2, enable(2))
+
+    val baseHigh4 = RegEnable(VecInit(rows.map(r => (r.base >> scaleBits).U((half.fracWidth + 1).W)))(address3), enable(3))
+    val carry4 = RegEnable((baseLow3 +& product3) >> scaleBits, enable(3))
+    val sticky4 = RegEnable(sticky3, enable(3))
+    (Cat(1.U(1.W), baseHigh4 + carry4), sticky4)
+  }
+
   private val halfResult = Wire(Vec(4, UInt(16.W)))
   private val halfFlags = Wire(Vec(4, UInt(5.W)))
   private val singleResult = Wire(Vec(2, UInt(32.W)))
@@ -269,55 +345,54 @@ class VfExp2_EVU(width: Int = 64) extends Module {
     val dt = t - half.tFracBits
     val dc = cf - half.coeffFracBits
     val p = wide.fracWidth
-    val h = computeS1ForFmt(io.src(16 * lane + 15, 16 * lane), half, halfA)
+    val h = computeS1ForFmt(io.src(16 * lane + 15, 16 * lane), half, if (dual) Some(halfA) else None)
     // Align both the local coordinate and the coefficients to one binary point.
     // Nearby coefficient bit patterns can then share the B/C table decoder.
     val (kind, hasFrac, k, local, addr, a) = if (dual) {
-      val s = computeS1ForFmt(io.src(16 * lane + 31, 16 * lane), single, singleA)
+      val s = computeS1ForFmt(io.src(16 * lane + 31, 16 * lane), single, Some(singleA))
       (Mux(singleMode, s._1, h._1), Mux(singleMode, s._2, h._2),
        Mux(singleMode, s._3, h._3), Mux(singleMode, s._4, h._4 << dt),
        Cat(singleMode, Mux(singleMode, s._5, h._5)), Mux(singleMode, s._6, h._6 << dc))
     } else h
-    def table(field: ((Int, Int, Int)) => Int): Vec[UInt] = {
-      val narrow = half.coeffs.map(row => (BigInt(field(row)) << dc).U)
-      VecInit(if (dual) narrow ++ single.coeffs.map(row => field(row).U) else narrow)
-    }
-
-    val local1 = RegEnable(local, issue)
-    val address1 = RegEnable(addr, issue)
-    val a1 = RegEnable(a, issue)
-    val productHi2 = RegEnable((a1 * local1) >> t, enable(1))
-    val b2 = RegEnable(table(_._2)(address1), enable(1))
-    val local2 = RegEnable(local1, enable(1))
-    val address2 = RegEnable(address1, enable(1))
-    val hValue = (productHi2 +& b2) >> 1
-    // floor(2^dc*x) rounded down to a multiple of 2^dc = 2^dc*floor(x).
-    // Preserve the original Horner truncation in half mode.
-    val horner3 = RegEnable(if (dual)
-      Cat(hValue(hValue.getWidth - 1, dc), Mux(mode(2), hValue(dc - 1, 0), 0.U))
-      else hValue, enable(2))
-    val local3 = RegEnable(local2, enable(2))
-    val address3 = RegEnable(address2, enable(2))
-    val product = horner3 * local3
-    val upper4 = RegEnable(product >> (t - 1), enable(3))
-    val tail4 = RegEnable(product(t - 2, 0).orR, enable(3))
-    val c4 = RegEnable(table(_._3)(address3), enable(3))
-
-    // C has no bits below this boundary, so the discarded product tail
-    // cannot carry into the sum. From now on it contributes only to sticky.
-    val sum4 = c4 + upper4
-    def prefix(fmt: VfExp2Format): (UInt, Bool) = {
-      val cut = cf - fmt.fracWidth - 1
-      require(cut >= 0)
-      val extra = if (cut == 0) tail4 else tail4 || sum4(cut - 1, 0).orR
-      // Explicit leading one, fraction and guard in native precision.
-      (Cat(1.U(1.W), sum4(cf - 1, cut)), extra)
-    }
-    val hh = prefix(half)
     val (prefix4, sticky4) = if (dual) {
+      def table(field: ((Int, Int, Int)) => Int): Vec[UInt] = {
+        val narrow = half.coeffs.map(row => (BigInt(field(row)) << dc).U)
+        VecInit(narrow ++ single.coeffs.map(row => field(row).U))
+      }
+
+      val local1 = RegEnable(local, issue)
+      val address1 = RegEnable(addr, issue)
+      val a1 = RegEnable(a, issue)
+      val productHi2 = RegEnable((a1 * local1) >> t, enable(1))
+      val b2 = RegEnable(table(_._2)(address1), enable(1))
+      val local2 = RegEnable(local1, enable(1))
+      val address2 = RegEnable(address1, enable(1))
+      val hValue = (productHi2 +& b2) >> 1
+      // floor(2^dc*x) rounded down to a multiple of 2^dc = 2^dc*floor(x).
+      // Preserve the original Horner truncation in half mode.
+      val horner3 = RegEnable(
+        Cat(hValue(hValue.getWidth - 1, dc), Mux(mode(2), hValue(dc - 1, 0), 0.U)), enable(2))
+      val local3 = RegEnable(local2, enable(2))
+      val address3 = RegEnable(address2, enable(2))
+      val product = horner3 * local3
+      val upper4 = RegEnable(product >> (t - 1), enable(3))
+      val tail4 = RegEnable(product(t - 2, 0).orR, enable(3))
+      val c4 = RegEnable(table(_._3)(address3), enable(3))
+
+      // C has no bits below this boundary, so the discarded product tail
+      // cannot carry into the sum. From now on it contributes only to sticky.
+      val sum4 = c4 + upper4
+      def prefix(fmt: VfExp2Format): (UInt, Bool) = {
+        val cut = cf - fmt.fracWidth - 1
+        require(cut >= 0)
+        val extra = if (cut == 0) tail4 else tail4 || sum4(cut - 1, 0).orR
+        // Explicit leading one, fraction and guard in native precision.
+        (Cat(1.U(1.W), sum4(cf - 1, cut)), extra)
+      }
+      val hh = prefix(half)
       val ss = prefix(single)
       (Mux(mode(4), ss._1, hh._1), Mux(mode(4), ss._2, hh._2))
-    } else hh
+    } else halfLinePrefix(local, addr)
     val sig5 = RegEnable(prefix4, enable(4))
     val sticky5 = RegEnable(sticky4, enable(4))
 

@@ -328,6 +328,59 @@ object VfExp2Tables {
   )
 }
 
+// Elaboration only. Fit each line against the *truncated* original Horner
+// polynomial, not against real-valued exp2. No coefficients are hand tuned.
+private object VfExp2NarrowLines {
+  val xBits = 8
+  val slopeBits = 9
+  val scaleBits = 14
+  // BF16 uses a Q11 intercept and five coordinate bits. Shifting both its
+  // intercept and coordinate by three lets it use the FP16 Q14 datapath.
+  val bfShift = 3
+  case class Line(base: Int, slope: Int)
+
+  def fit(fmt: VfExp2Format, shift: Int): Seq[Line] = {
+    val xWidth = xBits - shift
+    val length = 1 << xWidth
+    val localBits = fmt.tFracBits - fmt.segmentBits
+    val one = 1L << (fmt.fracWidth + 1) // unit in significand + guard encoding
+    val scale = 1L << (scaleBits - shift)
+    val cut = fmt.coeffFracBits + fmt.tFracBits - 1 - (fmt.fracWidth + 1)
+    require(localBits >= xWidth && cut > 0 && fmt.width == 16)
+    fmt.coeffs.zipWithIndex.flatMap { case ((a, b, c), segment) =>
+      (0 until (1 << (localBits - xWidth))).map { part =>
+        val prefix = Array.tabulate(length) { x =>
+          val t = part * length + x
+          val h = (((a.toLong * t) >> fmt.tFracBits) + b) >> 1
+          val raw = (c.toLong << (fmt.tFracBits - 1)) + h * t
+          require(((raw & ((1L << cut) - 1)) != 0) == (segment != 0 || t != 0),
+            s"sticky mismatch: segment $segment, coordinate $t")
+          (raw >> cut) - one // the leading one is implicit in the table
+        }
+        // At each x, floor((base + slope*x)/scale) must equal prefix(x).
+        // Intersect the inclusive bounds on base. The endpoints alone also
+        // bound the candidate slopes; intermediate x's decide exactness.
+        val span = (prefix.last - prefix.head) * scale
+        val first = math.max(0L, (span - (scale - 1)) / (length - 1)).toInt
+        val last = math.min((1L << slopeBits) - 1, (span + scale - 1) / (length - 1)).toInt
+        (first to last).iterator.map { m =>
+          var lo = 0L
+          var hi = one * scale - 1
+          var x = 0
+          while (x < length && lo <= hi) {
+            val bound = prefix(x) * scale - m * x
+            lo = math.max(lo, bound)
+            hi = math.min(hi, bound + scale - 1)
+            x += 1
+          }
+          (m, lo, hi)
+        }.collectFirst { case (m, lo, hi) if lo <= hi => Line((lo << shift).toInt, m) }
+          .getOrElse(throw new IllegalArgumentException(s"No exact line: segment $segment, part $part"))
+      }
+    }
+  }
+}
+
 object VfExp2Pipe {
   val latency = 6
 }
@@ -350,10 +403,6 @@ class VfExp2Pipe(fmtFP16: VfExp2Format, fmtBF16Opt: Option[VfExp2Format], laneCo
   private val kWidth = 9
   private val coeffWidth = fmtFP16.coeffFracBits + 2
   private val tFracBits = fmtFP16.tFracBits
-  private val localTKeep = fmtFP16.tFracBits - fmtFP16.segmentBits
-  private val coeffWidthBF16 = fmtBF16.coeffFracBits + 2
-  private val tFracBitsBF16 = fmtBF16.tFracBits
-  private val localTKeepBF16 = tFracBitsBF16 - fmtBF16.segmentBits
   private val formats = Seq(fmtFP16) ++ fmtBF16Opt.toSeq
   private val productHiWidth = formats.map(f => f.coeffFracBits + 2 - f.segmentBits).max
   private val roundFracBits = fmtFP16.fracWidth + 2 // fraction, guard, sticky
@@ -778,7 +827,7 @@ class VfExp2Pipe(fmtFP16: VfExp2Format, fmtBF16Opt: Option[VfExp2Format], laneCo
   private def computeS1ForFmt(
       src: UInt,
       fmt: VfExp2Format,
-      coeffA: Vec[UInt]
+      coeffA: Option[Vec[UInt]]
   ): (UInt, Bool, SInt, UInt, UInt, UInt) = {
     val exp = src(fmt.fracWidth + fmt.expWidth - 1, fmt.fracWidth)
     val frac = src(fmt.fracWidth - 1, 0)
@@ -884,16 +933,6 @@ class VfExp2Pipe(fmtFP16: VfExp2Format, fmtBF16Opt: Option[VfExp2Format], laneCo
     val segIdx = Mux(sign.asBool, negSegIdx, posSegIdx)
     val localT = Mux(sign.asBool, negLocalT, posLocalT)
 
-    // At an exact segment boundary localT is zero, so A is multiplied by
-    // zero and its index is irrelevant. roundedNegativeWrap also implies a
-    // zero posSegIdx. Therefore the A address is simply sign-controlled bit
-    // inversion; the exact segIdx above is retained for later B/C lookups.
-    // Keep the sign-controlled inversion as an explicit narrow node before
-    // Vec indexing. Older Verilator versions widen an XOR that is inlined into
-    // a packed-array index; dontTouch preserves this width boundary.
-    val coeffASegIdx = Mux(sign.asBool, (~posSegIdx).asUInt, posSegIdx)
-    dontTouch(coeffASegIdx)
-
     val specialKind = WireDefault(spNone)
     when(isSNaN) {
       specialKind := spSNaN
@@ -910,7 +949,18 @@ class VfExp2Pipe(fmtFP16: VfExp2Format, fmtBF16Opt: Option[VfExp2Format], laneCo
     // Only A is consumed in the following multiplier stage. B and C are
     // looked up later from the pipelined segment index, removing two ROM
     // selection cones from the input-to-S1 paths.
-    val selectedCoeffA = coeffA(coeffASegIdx)
+    val selectedCoeffA = coeffA.map { table =>
+      // At an exact segment boundary localT is zero, so A is multiplied by
+      // zero and its index is irrelevant. roundedNegativeWrap also implies a
+      // zero posSegIdx. Therefore the A address is simply sign-controlled bit
+      // inversion; the exact segIdx above is retained for later B/C lookups.
+      // Keep the sign-controlled inversion as an explicit narrow node before
+      // Vec indexing. Older Verilator versions widen an XOR that is inlined into
+      // a packed-array index; dontTouch preserves this width boundary.
+      val coeffASegIdx = Mux(sign.asBool, (~posSegIdx).asUInt, posSegIdx)
+      dontTouch(coeffASegIdx)
+      table(coeffASegIdx)
+    }.getOrElse(0.U)
 
     (specialKind,
       hasFracExact,
@@ -937,272 +987,94 @@ class VfExp2Pipe(fmtFP16: VfExp2Format, fmtBF16Opt: Option[VfExp2Format], laneCo
   val isBF16_S4: Option[Bool] = if (hasBF16) Some(RegEnable(isBF16_S3.get, fireS3)) else None
   val isBF16_S5: Option[Bool] = if (hasBF16) Some(RegEnable(isBF16_S4.get, fireS4)) else None
 
-  // Coefficient lookups are distributed across S1/S2/S4. Each stage selects
-  // only the coefficient it consumes next, while segIdx is pipelined.
-  val coeffA_FP16 = VecInit(fmtFP16.coeffs.map(_._1.U(coeffWidth.W)))
-  val coeffB_FP16 = VecInit(fmtFP16.coeffs.map(_._2.U(coeffWidth.W)))
-  val coeffC_FP16 = VecInit(fmtFP16.coeffs.map(_._3.U(coeffWidth.W)))
-  val coeffA_BF16: Option[Vec[UInt]] =
-    if (hasBF16) Some(VecInit(fmtBF16.coeffs.map(_._1.U(coeffWidthBF16.W)))) else None
-  val coeffB_BF16: Option[Vec[UInt]] =
-    if (hasBF16) Some(VecInit(fmtBF16.coeffs.map(_._2.U(coeffWidthBF16.W)))) else None
-  val coeffC_BF16: Option[Vec[UInt]] =
-    if (hasBF16) Some(VecInit(fmtBF16.coeffs.map(_._3.U(coeffWidthBF16.W)))) else None
+  // These are mutually exclusive elaboration branches: pipe16 contains no
+  // Horner multipliers, and the standalone FP32 pipe contains no line tables.
+  private def polyTable(field: ((Int, Int, Int)) => Int): Option[Vec[UInt]] =
+    if (hasBF16) None else Some(VecInit(fmtFP16.coeffs.map(row => field(row).U(coeffWidth.W))))
+  private val coeffA = polyTable(_._1)
+  private val coeffB = polyTable(_._2)
+  private val coeffC = polyTable(_._3)
 
-  // ── Stage 1: parallel FP16 + BF16 computation, mux at register inputs ──
-  val stage1SpecialKindNext = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
-  val stage1HasFracNext = Wire(Vec(laneCount, Bool()))
-  val stage1KNext = Wire(Vec(laneCount, SInt(kWidth.W)))
-  val stage1LocalTNext = Wire(Vec(laneCount, UInt(localTKeep.W)))
-  val stage1SegIdxNext = Wire(Vec(laneCount, UInt(fmtFP16.segmentBits.W)))
-  val stage1CoeffANext = Wire(Vec(laneCount, UInt(coeffWidth.W)))
+  private val lineTables = fmtBF16Opt.map { bf =>
+    import VfExp2NarrowLines._
+    val half = fit(fmtFP16, 0)
+    val bfloat = fit(bf, bfShift)
+    require(half.size == 512 && bfloat.size == 128 && fmtFP16.fracWidth - bf.fracWidth == bfShift)
+    val rows = half ++ bfloat
+    val lowMask = (1 << scaleBits) - 1
+    (VecInit(rows.map(_.slope.U(slopeBits.W))),
+     VecInit(rows.map(r => (r.base & lowMask).U(scaleBits.W))),
+     VecInit(rows.map(r => (r.base >> scaleBits).U((fmtFP16.fracWidth + 1).W))))
+  }
 
+  // The original single-format S1-S5 Horner arithmetic (FP32).
+  private def polynomialSig(local: UInt, seg: UInt, a: UInt): UInt = {
+    val local1 = RegEnable(local, io.fire)
+    val addr1 = RegEnable(seg, io.fire)
+    val a1 = RegEnable(a, io.fire)
+    val hi2 = RegEnable(((a1 * local1) >> tFracBits).pad(productHiWidth), fireS1)
+    val b2 = RegEnable(coeffB.get(addr1), fireS1)
+    val local2 = RegEnable(local1, fireS1)
+    val addr2 = RegEnable(addr1, fireS1)
+    val h3 = RegEnable((hi2 +& b2) >> 1, fireS2)
+    val local3 = RegEnable(local2, fireS2)
+    val addr3 = RegEnable(addr2, fireS2)
+    val product = h3 * local3
+    val hi4 = RegEnable(product >> (tFracBits - 1), fireS3)
+    val tail4 = RegEnable(product(tFracBits - 2, 0).orR, fireS3)
+    val c4 = RegEnable(coeffC.get(addr3), fireS3)
+    val sum = c4 + hi4
+    val guardBit = fmtFP16.coeffFracBits - fmtFP16.fracWidth - 1
+    val sticky = if (guardBit == 0) tail4 else tail4 || sum(guardBit - 1, 0).orR
+    RegEnable(Cat(sum(fmtFP16.coeffFracBits, guardBit), sticky), fireS4)
+  }
+
+  private def lineSig(halfLocal: UInt, halfSeg: UInt, bfLocal: UInt, bfSeg: UInt): UInt = {
+    import VfExp2NarrowLines._
+    val (slopes, lowBases, highBases) = lineTables.get
+    val halfRow = Cat(halfSeg, halfLocal(halfLocal.getWidth - 1, xBits))
+    val bfRow = Cat(bfSeg, bfLocal(bfLocal.getWidth - 1, xBits - bfShift))
+    // The format tag selects rows 512..639; exclude it from the sticky test.
+    val addr1 = RegEnable(Cat(io.isBF16, Mux(io.isBF16, bfRow, halfRow)), io.fire)
+    val x1 = RegEnable(Mux(io.isBF16, bfLocal(xBits - bfShift - 1, 0) << bfShift,
+      halfLocal(xBits - 1, 0)), io.fire)
+    val sticky2 = RegEnable(addr1(halfRow.getWidth - 1, 0).orR || x1.orR, fireS1)
+    val slope2 = RegEnable(slopes(addr1), fireS1)
+    val x2 = RegEnable(x1, fireS1)
+    val addr2 = RegEnable(addr1, fireS1)
+    val product3 = RegEnable(slope2 * x2, fireS2)
+    val baseLow3 = RegEnable(lowBases(addr2), fireS2)
+    val addr3 = RegEnable(addr2, fireS2)
+    val sticky3 = RegEnable(sticky2, fireS2)
+    val carry4 = RegEnable((baseLow3 +& product3) >> scaleBits, fireS3)
+    val baseHigh4 = RegEnable(highBases(addr3), fireS3)
+    val sticky4 = RegEnable(sticky3, fireS3)
+    val bits = baseHigh4 + carry4 // fraction and guard in the selected format
+    val halfSig = Cat(1.U(1.W), bits, sticky4)
+    val bfSig = Cat(1.U(1.W), bits(fmtBF16.fracWidth, 0), sticky4) << bfShift
+    RegEnable(Mux(isBF16_S4.get, bfSig, halfSig), fireS4)
+  }
+
+  private def toStage5[T <: Data](value: T): T =
+    Seq(io.fire, fireS1, fireS2, fireS3, fireS4).foldLeft(value)((v, en) => RegEnable(v, en))
+
+  val stage5SpecialKind = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
+  val stage5HasFrac = Wire(Vec(laneCount, Bool()))
+  val stage5K = Wire(Vec(laneCount, SInt(kWidth.W)))
+  val stage5SigScaled = Wire(Vec(laneCount, UInt(sigScaledWidth.W)))
   for (lane <- 0 until laneCount) {
     val src = io.src(lane)
-
-    // FP16 path (always computed)
-    val (fp16SpKind, fp16HasF, fp16K, fp16LT, fp16SegIdx, fp16CA) =
-      computeS1ForFmt(src, fmtFP16, coeffA_FP16)
-
-    if (hasBF16) {
-      val (bf16SpKind, bf16HasF, bf16K, bf16LT, bf16SegIdx, bf16CA) =
-        computeS1ForFmt(src, fmtBF16, coeffA_BF16.get)
-
-      stage1SpecialKindNext(lane) := Mux(io.isBF16, bf16SpKind, fp16SpKind)
-      stage1HasFracNext(lane) := Mux(io.isBF16, bf16HasF, fp16HasF)
-      stage1KNext(lane) := Mux(io.isBF16, bf16K, fp16K)
-      stage1LocalTNext(lane) := Mux(
-        io.isBF16,
-        Cat(0.U((localTKeep - localTKeepBF16).W), bf16LT),
-        fp16LT
-      )
-      stage1SegIdxNext(lane) := Mux(
-        io.isBF16,
-        Cat(0.U((fmtFP16.segmentBits - fmtBF16.segmentBits).W), bf16SegIdx),
-        fp16SegIdx
-      )
-      stage1CoeffANext(lane) := Mux(
-        io.isBF16,
-        Cat(0.U((coeffWidth - coeffWidthBF16).W), bf16CA),
-        fp16CA
-      )
-    } else {
-      stage1SpecialKindNext(lane) := fp16SpKind
-      stage1HasFracNext(lane) := fp16HasF
-      stage1KNext(lane) := fp16K
-      stage1LocalTNext(lane) := fp16LT
-      stage1SegIdxNext(lane) := fp16SegIdx
-      stage1CoeffANext(lane) := fp16CA
-    }
+    val (kind, frac, k, local, seg, a) = computeS1ForFmt(src, fmtFP16, coeffA)
+    val (kindIn, fracIn, kIn, sig5) = if (hasBF16) {
+      val (bk, bf, be, bl, bs, _) = computeS1ForFmt(src, fmtBF16, None)
+      (Mux(io.isBF16, bk, kind), Mux(io.isBF16, bf, frac), Mux(io.isBF16, be, k),
+       lineSig(local, seg, bl, bs))
+    } else (kind, frac, k, polynomialSig(local, seg, a))
+    stage5SpecialKind(lane) := toStage5(kindIn)
+    stage5HasFrac(lane) := toStage5(fracIn)
+    stage5K(lane) := toStage5(kIn)
+    stage5SigScaled(lane) := sig5
   }
-
-  val stage1SpecialKind = RegEnable(
-    stage1SpecialKindNext,
-    io.fire
-  )
-  val stage1HasFrac =
-    RegEnable(stage1HasFracNext, io.fire)
-  val stage1K =
-    RegEnable(stage1KNext, io.fire)
-  val stage1LocalT = RegEnable(
-    stage1LocalTNext,
-    io.fire
-  )
-  val stage1SegIdx = RegEnable(
-    stage1SegIdxNext,
-    io.fire
-  )
-  val stage1CoeffA = RegEnable(
-    stage1CoeffANext,
-    io.fire
-  )
-
-  // Stage 2: multiplier A * localT (FP16 widths, BF16 zero-extended)
-  val stage2SpecialKindNext = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
-  val stage2HasFracNext = Wire(Vec(laneCount, Bool()))
-  val stage2KNext = Wire(Vec(laneCount, SInt(kWidth.W)))
-  val stage2LocalTNext = Wire(Vec(laneCount, UInt(localTKeep.W)))
-  val stage2SegIdxNext = Wire(Vec(laneCount, UInt(fmtFP16.segmentBits.W)))
-  val stage2CoeffBNext = Wire(Vec(laneCount, UInt(coeffWidth.W)))
-  val stage2ProductHiNext = Wire(Vec(laneCount, UInt(productHiWidth.W)))
-
-  for (lane <- 0 until laneCount) {
-    val locT = stage1LocalT(lane)
-    stage2SpecialKindNext(lane) := stage1SpecialKind(lane)
-    stage2HasFracNext(lane) := stage1HasFrac(lane)
-    stage2KNext(lane) := stage1K(lane)
-    stage2LocalTNext(lane) := locT
-    stage2SegIdxNext(lane) := stage1SegIdx(lane)
-    val coeffB_FP16Selected = coeffB_FP16(stage1SegIdx(lane))
-    val selectedCoeffB = if (hasBF16) {
-      val coeffB_BF16Selected = coeffB_BF16.get(
-        stage1SegIdx(lane)(fmtBF16.segmentBits - 1, 0)
-      )
-      Mux(
-        isBF16_S1.get,
-        Cat(0.U((coeffWidth - coeffWidthBF16).W), coeffB_BF16Selected),
-        coeffB_FP16Selected
-      )
-    } else coeffB_FP16Selected
-    stage2CoeffBNext(lane) := selectedCoeffB
-    val product = stage1CoeffA(lane) * locT
-    stage2ProductHiNext(lane) := (if (hasBF16)
-      Mux(isBF16_S1.get, product >> tFracBitsBF16, product >> tFracBits)
-    else product >> tFracBits)
-  }
-
-  val stage2SpecialKind = RegEnable(
-    stage2SpecialKindNext,
-    fireS1
-  )
-  val stage2HasFrac =
-    RegEnable(stage2HasFracNext, fireS1)
-  val stage2K =
-    RegEnable(stage2KNext, fireS1)
-  val stage2LocalT = RegEnable(
-    stage2LocalTNext,
-    fireS1
-  )
-  val stage2SegIdx = RegEnable(
-    stage2SegIdxNext,
-    fireS1
-  )
-  val stage2CoeffB = RegEnable(
-    stage2CoeffBNext,
-    fireS1
-  )
-  val stage2ProductHi = RegEnable(
-    stage2ProductHiNext,
-    fireS1
-  )
-
-  // floor((A*T + B*2^t)/2^(t+1)) = (floor(A*T/2^t) + B) >> 1.
-  val stage3SpecialKindNext = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
-  val stage3HasFracNext = Wire(Vec(laneCount, Bool()))
-  val stage3KNext = Wire(Vec(laneCount, SInt(kWidth.W)))
-  val stage3LocalTNext = Wire(Vec(laneCount, UInt(localTKeep.W)))
-  val stage3SegIdxNext = Wire(Vec(laneCount, UInt(fmtFP16.segmentBits.W)))
-  val stage3HornerNext = Wire(Vec(laneCount, UInt(coeffWidth.W)))
-
-  for (lane <- 0 until laneCount) {
-    stage3SpecialKindNext(lane) := stage2SpecialKind(lane)
-    stage3HasFracNext(lane) := stage2HasFrac(lane)
-    stage3KNext(lane) := stage2K(lane)
-    stage3LocalTNext(lane) := stage2LocalT(lane)
-    stage3SegIdxNext(lane) := stage2SegIdx(lane)
-    stage3HornerNext(lane) := (stage2ProductHi(lane) +& stage2CoeffB(lane)) >> 1
-  }
-
-  val stage3SpecialKind = RegEnable(
-    stage3SpecialKindNext,
-    fireS2
-  )
-  val stage3HasFrac =
-    RegEnable(stage3HasFracNext, fireS2)
-  val stage3K =
-    RegEnable(stage3KNext, fireS2)
-  val stage3LocalT = RegEnable(
-    stage3LocalTNext,
-    fireS2
-  )
-  val stage3SegIdx = RegEnable(
-    stage3SegIdxNext,
-    fireS2
-  )
-  val stage3Horner = RegEnable(
-    stage3HornerNext,
-    fireS2
-  )
-
-  // Stage 4: split H*T at the binary point of C. C has no bits below it.
-  val stage4SpecialKindNext = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
-  val stage4HasFracNext = Wire(Vec(laneCount, Bool()))
-  val stage4KNext = Wire(Vec(laneCount, SInt(kWidth.W)))
-  val stage4CoeffCNext = Wire(Vec(laneCount, UInt(coeffWidth.W)))
-  val stage4ProductHiNext = Wire(Vec(laneCount, UInt((productHiWidth + 1).W)))
-  val stage4StickyNext = Wire(Vec(laneCount, Bool()))
-
-  for (lane <- 0 until laneCount) {
-    stage4SpecialKindNext(lane) := stage3SpecialKind(lane)
-    stage4HasFracNext(lane) := stage3HasFrac(lane)
-    stage4KNext(lane) := stage3K(lane)
-    val coeffC_FP16Selected = coeffC_FP16(stage3SegIdx(lane))
-    val selectedCoeffC = if (hasBF16) {
-      val coeffC_BF16Selected = coeffC_BF16.get(
-        stage3SegIdx(lane)(fmtBF16.segmentBits - 1, 0)
-      )
-      Mux(
-        isBF16_S3.get,
-        Cat(0.U((coeffWidth - coeffWidthBF16).W), coeffC_BF16Selected),
-        coeffC_FP16Selected
-      )
-    } else coeffC_FP16Selected
-    stage4CoeffCNext(lane) := selectedCoeffC
-
-    val product = stage3Horner(lane) * stage3LocalT(lane)
-    val hi = product >> (tFracBits - 1)
-    val sticky = product(tFracBits - 2, 0).orR
-    if (hasBF16) {
-      stage4ProductHiNext(lane) := Mux(isBF16_S3.get, product >> (tFracBitsBF16 - 1), hi)
-      stage4StickyNext(lane) := Mux(isBF16_S3.get, product(tFracBitsBF16 - 2, 0).orR, sticky)
-    } else {
-      stage4ProductHiNext(lane) := hi
-      stage4StickyNext(lane) := sticky
-    }
-  }
-
-  val stage4SpecialKind = RegEnable(
-    stage4SpecialKindNext,
-    fireS3
-  )
-  val stage4HasFrac =
-    RegEnable(stage4HasFracNext, fireS3)
-  val stage4K =
-    RegEnable(stage4KNext, fireS3)
-  val stage4CoeffC = RegEnable(
-    stage4CoeffCNext,
-    fireS3
-  )
-  val stage4ProductHi = RegEnable(
-    stage4ProductHiNext,
-    fireS3
-  )
-  val stage4Sticky = RegEnable(stage4StickyNext, fireS3)
-
-  // Stage 5: retain the native significand, guard and sticky. Subnormals
-  // only shift further right, so they need no additional product bits.
-  val stage5SpecialKindNext = Wire(Vec(laneCount, UInt(specialKindWidth.W)))
-  val stage5HasFracNext = Wire(Vec(laneCount, Bool()))
-  val stage5KNext = Wire(Vec(laneCount, SInt(kWidth.W)))
-  val stage5SigScaledNext = Wire(Vec(laneCount, UInt(sigScaledWidth.W)))
-
-  for (lane <- 0 until laneCount) {
-    stage5SpecialKindNext(lane) := stage4SpecialKind(lane)
-    stage5HasFracNext(lane) := stage4HasFrac(lane)
-    stage5KNext(lane) := stage4K(lane)
-    val sum = stage4CoeffC(lane) + stage4ProductHi(lane)
-    def forRounding(fmt: VfExp2Format): UInt = {
-      val guardBit = fmt.coeffFracBits - fmt.fracWidth - 1
-      val tail = stage4Sticky(lane)
-      val sticky = if (guardBit == 0) tail else tail || sum(guardBit - 1, 0).orR
-      Cat(sum(fmt.coeffFracBits, guardBit), sticky) << (fmtFP16.fracWidth - fmt.fracWidth)
-    }
-    val native = forRounding(fmtFP16)
-    stage5SigScaledNext(lane) := (if (hasBF16) Mux(isBF16_S4.get, forRounding(fmtBF16), native) else native)
-  }
-
-  val stage5SpecialKind = RegEnable(
-    stage5SpecialKindNext,
-    fireS4
-  )
-  val stage5HasFrac =
-    RegEnable(stage5HasFracNext, fireS4)
-  val stage5K =
-    RegEnable(stage5KNext, fireS4)
-  val stage5SigScaled = RegEnable(
-    stage5SigScaledNext,
-    fireS4
-  )
 
   // Stage 6: shared FP16/BF16 rounding; FP32 uses the single-format path
   val resultNext = Wire(Vec(laneCount, UInt(fmtFP16.width.W)))
