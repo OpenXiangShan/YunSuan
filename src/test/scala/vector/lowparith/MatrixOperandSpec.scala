@@ -128,12 +128,78 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
         val sum = a.indices.filter(active).map(i => unpack(a(i)) * unpack(w(i))).sum.toFloat
         val sx = if (sa == 255) Float.NaN else Math.scalb(1.0f, sa - 127)
         val expected = ((sum * sx) * Math.scalb(1.0f, sw - 127)) + seed
-        d.clock.step(12)
+        var waited = 0
+        while (!d.io.out.valid.peek().litToBoolean && waited < 32) {
+          d.clock.step()
+          waited += 1
+        }
         d.io.out.valid.expect(true.B)
         d.io.out.bits.data.expect(bits(expected).U)
         d.io.out.bits.fflags.expect((if (example == 11) 5 else 0).U)
         d.clock.step(2)
         d.io.out.bits.data.expect(bits(expected).U)
+        d.io.out.ready.poke(true.B)
+        d.clock.step()
+        d.io.out.ready.poke(false.B)
+      }
+    }
+  }
+
+  it should "discard every in-flight stage on flush before accepting the next block" in {
+    test(new MatrixBlockDot(8)).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
+      d.io.cmd.valid.poke(false.B)
+      d.io.in.valid.poke(false.B)
+      d.io.out.ready.poke(false.B)
+      d.io.flush.poke(false.B)
+      def start(seed: Long): Unit = {
+        d.io.cmd.ready.expect(true.B)
+        d.io.cmd.valid.poke(true.B)
+        d.io.cmd.bits.format.poke(BlockDotFormat.mxInt4)
+        d.io.cmd.bits.seed.poke(seed.U)
+        d.io.cmd.bits.scaleA.poke(127.U)
+        d.io.cmd.bits.scaleW.poke(127.U)
+        d.clock.step()
+        d.io.cmd.valid.poke(false.B)
+      }
+      def send(beats: Int): Unit = {
+        d.io.in.valid.poke(true.B)
+        d.io.in.bits.a.poke("h11111111".U)
+        d.io.in.bits.w.poke("h11111111".U)
+        d.io.in.bits.mask.poke("hff".U)
+        for (_ <- 0 until beats) {
+          d.io.in.ready.expect(true.B)
+          d.clock.step()
+        }
+        d.io.in.valid.poke(false.B)
+      }
+      def waitResult(): Int = {
+        var cycles = 0
+        while (!d.io.out.valid.peek().litToBoolean && cycles < 32) {
+          d.clock.step()
+          cycles += 1
+        }
+        d.io.out.valid.expect(true.B)
+        cycles
+      }
+      start(0)
+      send(4)
+      val drain = waitResult()
+      d.io.out.ready.poke(true.B)
+      d.clock.step()
+      d.io.out.ready.poke(false.B)
+      for (offset <- 0 to 4 + drain) {
+        start(bits(-15.0f))
+        send(offset.min(4))
+        if (offset > 4) d.clock.step(offset - 4)
+        d.io.flush.poke(true.B)
+        d.clock.step()
+        d.io.flush.poke(false.B)
+        d.io.out.valid.expect(false.B)
+        start(bits(7.0f))
+        send(4)
+        assert(waitResult() == drain)
+        d.io.out.bits.data.expect(bits(39.0f).U)
+        d.io.out.bits.fflags.expect(0.U)
         d.io.out.ready.poke(true.B)
         d.clock.step()
         d.io.out.ready.poke(false.B)
