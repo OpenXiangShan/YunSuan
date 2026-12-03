@@ -37,6 +37,9 @@ class BF16ArithmeticSpec extends AnyFlatSpec with ChiselScalatestTester {
     if (exact == 0)
       return Expected(if (mul) sign else if (a == 32768 && b == 32768) 32768 else 0, 0)
     val mag = exact.abs
+    // Tininess before rounding: the exact magnitude is below the smallest
+    // normal 2^-126, even if RNE rounds it up to the smallest normal.
+    val tiny = mag < (BigInt(1) << (-126 - power))
     val discard = (mag.bitLength - 8).max(-133 - power).max(0)
     val unit = BigInt(1) << discard
     val (retained, rem) = mag /% unit
@@ -45,10 +48,11 @@ class BF16ArithmeticSpec extends AnyFlatSpec with ChiselScalatestTester {
     val biased = rounded.bitLength - 1 + power + 127
     val negative = if (exact < 0) 32768 else 0
     val nx = if (rem != 0) 1 else 0
+    val uf = if (tiny && nx != 0) 2 else 0
     if (biased >= 255) Expected(negative | 0x7f80, 5)
     else if (biased <= 0 || rounded == 0)
-      Expected(negative | (rounded >> (-133 - power)).toInt, nx * 3)
-    else Expected(negative | (biased << 7) | ((rounded >> (rounded.bitLength - 8)).toInt & 127), nx)
+      Expected(negative | (rounded >> (-133 - power)).toInt, uf + nx)
+    else Expected(negative | (biased << 7) | ((rounded >> (rounded.bitLength - 8)).toInt & 127), uf + nx)
   }
 
   it should "return R1 results, accrued active flags and the matching tag after two edges" in {
@@ -141,6 +145,30 @@ class BF16ArithmeticSpec extends AnyFlatSpec with ChiselScalatestTester {
         check()
         println(s"BF16_ARITH_REPLAY_PASS file=$name values=$count")
       }
+    }
+  }
+
+  it should "raise UF and NX when RNE promotes a tiny product to the smallest normal" in {
+    // 0x0080 (2^-126) x 0x3f7f (255/256) = 255 * 2^-134, just below 2^-126.
+    // RNE rounds it up to the smallest normal 0x0080, but the exact result was
+    // tiny, so the flags must be UF | NX = 0x03 rather than NX alone.
+    test(new BF16Arithmetic(lanes = 1)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+      dut.io.in.valid.poke(false.B)
+      dut.io.flush.poke(false.B)
+      dut.clock.step(2)
+      dut.io.in.valid.poke(true.B)
+      dut.io.in.bits.a(0).poke("h0080".U)
+      dut.io.in.bits.b(0).poke("h3f7f".U)
+      dut.io.in.bits.mul.poke(true.B)
+      dut.io.in.bits.active.poke(1.U)
+      dut.io.in.bits.tag.poke(0.U)
+      dut.clock.step()
+      dut.io.in.valid.poke(false.B)
+      dut.io.out.valid.expect(false.B)
+      dut.clock.step()
+      dut.io.out.valid.expect(true.B)
+      dut.io.out.bits.result(0).expect("h0080".U)
+      dut.io.out.bits.flags.expect(3.U)
     }
   }
 }
