@@ -131,9 +131,10 @@ class FP32ToFloat8Format(
   io.fflags := Cat(isSNaN, false.B, overflow, underflow, inexact)
 }
 
-class FP32ToInt8(signed: Boolean = true, pipeline: Boolean = false) extends Module {
+class FP32ToInt8(signed: Boolean = true, pipeline: Boolean = false, scaled: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val fire = if (pipeline) Some(Input(Bool())) else None
+    val factor = if (scaled) Some(Input(UInt(8.W))) else None
     val src = Input(UInt(32.W))
     val rm = Input(UInt(3.W))
     val result = Output(UInt(8.W))
@@ -165,7 +166,7 @@ class FP32ToInt8(signed: Boolean = true, pipeline: Boolean = false) extends Modu
   def stage[T <: Data](value: T): T = if (pipeline) RegEnable(value, io.fire.get) else value
   val sign = stage(signNext)
   val normalizedSig = stage(normalizedSigNext)
-  val sourceExp = stage(sourceExpNext)
+  val sourceExp = stage(io.factor.map(f => sourceExpNext + 127.S - f.zext).getOrElse(sourceExpNext))
   val isZero = stage(isZeroNext)
   val isInf = stage(isInfNext)
   val isNaN = stage(isNaNNext)
