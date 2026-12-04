@@ -2,13 +2,10 @@ package yunsuan.vector.cvt
 
 import chisel3._
 import chisel3.util._
-import yunsuan.vector.VectorConvert.{FP32ToInt8, FP32ToMXFPFormat}
 
-/** One optional conversion lane for CUTE-compatible matrix operands.
-  * Modes 0/1 encode signed/unsigned INT4, 2/3 decode them. Modes 4/5
-  * encode E2M3/E3M2, 6/7 decode them. FP6 uses a separate UE8M0 scale.
-  * Modes 8/9 encode/decode signed MXINT4 with a separate UE8M0 scale.
-  * All modes use RNE. A fired input updates the result on the next edge.
+/** One RNE conversion lane. Modes 0..3 encode/decode INT4/UINT4, 4..7
+  * encode/decode MX E2M3/E3M2, and 8/9 encode/decode scaled INT4.
+  * One fire captures one result. Scale is the separate UE8M0 byte.
   */
 class MatrixOperandConvert extends Module {
   val io = IO(new Bundle {
@@ -20,57 +17,93 @@ class MatrixOperandConvert extends Module {
     val fflags = Output(UInt(5.W))
   })
 
-  val scaledInt = io.mode(3)
-  val unsigned = !scaledInt && io.mode(0)
-  val intEncode = Module(new FP32ToInt8(signed = true, scaled = true))
-  intEncode.io.factor.get := Mux(scaledInt, io.factor, 127.U)
-  intEncode.io.src := io.src
-  intEncode.io.rm := 0.U
-  // Signed INT8 contains the entire target range of both INT4 and UINT4.
-  val rounded = intEncode.io.result.asSInt
-  val below = rounded < Mux(unsigned, 0.S, (-8).S)
-  val above = rounded > Mux(unsigned, 15.S, 7.S)
-  val invalid = intEncode.io.fflags(4) || below || above
-  val nan = io.src(30, 23).andR && io.src(22, 0).orR
-  val low = Mux(unsigned, 0.U(4.W), 8.U(4.W))
-  val high = Mux(unsigned, 15.U(4.W), 7.U(4.W))
-  val intCode = Mux(invalid, Mux(io.src(31) && !nan, low, high), rounded.asUInt(3, 0))
-  val intFlags = Mux(invalid, "b10000".U, intEncode.io.fflags)
-  val intDecode = Module(new IntegerToFP32(4))
-  intDecode.io.src := io.src(3, 0)
-  intDecode.io.signed := !unsigned
+  val fp6 = io.mode(2)
+  val e3 = io.mode(0)
+  val unsigned = io.mode === 1.U || io.mode === 3.U
+  val scaled = fp6 || io.mode(3)
+  val scale = Mux(scaled, io.factor, 127.U)
+  val badScale = scaled && io.factor.andR
 
-  // The smallest nonzero scaled integer is 2^-127. Only exponent zero
-  // requires a subnormal encoding, and shifting one place is exact.
-  val raw = intDecode.io.result
-  val exponent = raw(30, 23).zext +& io.factor.zext - 127.S
-  val overflow = io.src(3, 0).orR && exponent >= 255.S
-  val scaledMagnitude = Mux(exponent === 0.S, Cat(0.U(8.W), 1.U(1.W), raw(22, 1)),
-    Cat(exponent.asUInt(7, 0), raw(22, 0)))
-  val invalidScale = io.factor.andR
-  val scaledDecoded = MuxCase(Cat(raw(31), scaledMagnitude), Seq(
-    invalidScale -> "h7fc00000".U, !io.src(3, 0).orR -> 0.U,
-    overflow -> Cat(raw(31), "h7f800000".U(31.W))))
+  // At the smallest scale a FP32 subnormal has magnitude < 2. After
+  // seven leading zeroes it is below 2^-5, half the smallest FP6 step.
+  // The kept window covers six shifts plus four payload bits and guard.
+  val sign = io.src(31)
+  val exp = io.src(30, 23)
+  val frac = io.src(22, 0)
+  val head = Cat(exp.orR, frac(22, 13))
+  val prefix = head(10, 4)
+  val shift = Mux(prefix.orR, PriorityEncoder(Reverse(prefix)), 7.U)
+  val normalized = (head << shift)(10, 0)
+  val relExp = Mux(exp.orR, exp, 1.U).zext -& scale.zext - shift.zext
+  val nonzero = io.src(30, 0).orR
+  val special = exp.andR
+  val nan = special && frac.orR
 
-  // The PE stores each finite FP6 code right-aligned in a byte. Both
-  // formats share the same encode/decode primitives as the original MX FUs.
-  val floats = Seq((2, 3, 1), (3, 2, 3)).map { case (exp, frac, bias) =>
-    val encode = Module(new FP32ToMXFPFormat(exp, frac, bias, (1 << frac) - 1, hasNaN = false))
-    val decode = Module(new FloatToFP32(exp, frac, bias, hasNaN = false))
-    encode.io.src := io.src
-    decode.io.src := io.src(5, 0)
-    encode.io.factor := io.factor
-    decode.io.factor := io.factor
-    encode.io.rm := 0.U
-    decode.io.rm := 0.U
-    (encode.io, decode.io)
+  // Every target grid needs zero to four retained significand bits.
+  // Form the five RNE candidates in parallel with the exponent decode.
+  val rounded = (0 to 4).map { n =>
+    val keep = if (n == 0) 0.U(1.W) else normalized(10, 11 - n)
+    val guard = normalized(10 - n)
+    val sticky = normalized(9 - n, 0).orR || frac(12, 0).orR
+    (keep +& (guard && (sticky || keep(0))), guard || sticky)
   }
-  val results = Seq(intCode, intCode, intDecode.io.result, intDecode.io.result) ++
-    floats.map(_._1.result) ++ floats.map(_._2.result) ++
-    Seq(Mux(invalidScale, 7.U, intCode), scaledDecoded)
-  val flags = Seq(intFlags, intFlags, 0.U(5.W), 0.U(5.W)) ++
-    floats.map(_._1.fflags) ++ floats.map(_._2.fflags) ++
-    Seq(Mux(invalidScale, 16.U, intFlags), Mux(invalidScale, 16.U, Mux(overflow, 5.U, 0.U)))
-  io.result := RegEnable(VecInit(results.map(_.pad(32)))(io.mode), io.fire)
-  io.fflags := RegEnable(VecInit(flags)(io.mode), io.fire)
+  def quantize(fracBits: Int, bias: Int, maxExp: Int, integer: Boolean): (UInt, Bool, Bool) = {
+    val minGrid = if (integer) 0 else 1 - bias - fracBits
+    val ranges = (minGrid - 1 to maxExp).map { e =>
+      val keep = if (integer) e + 1 else (e - minGrid + 1).min(fracBits + 1)
+      val base = if (integer || e < 1 - bias) 0 else (e + bias - 1) << fracBits
+      val (mant, lost) = rounded(keep)
+      val code = base.U(6.W) + mant
+      (relExp === e.S, code, lost)
+    }
+    val mag = Mux1H(ranges.map { case (sel, code, _) => sel -> code })
+    val lost = Mux1H(ranges.map { case (sel, _, nx) => sel -> nx }) || (nonzero && relExp < (minGrid - 1).S)
+    (mag, lost, relExp > maxExp.S)
+  }
+  val (intMag, intLost, largeInt) = quantize(0, 0, 3, integer = true)
+  val intLimit = Mux(unsigned, Mux(sign, 0.U, 15.U), Mux(sign, 8.U, 7.U))
+  val clipped = badScale || special || largeInt || intMag > intLimit
+  val sat = Mux(badScale || !sign || nan, Mux(unsigned, 15.U, 7.U), Mux(unsigned, 0.U, 8.U))
+  val intCode = Mux(clipped, sat, Mux(sign, -intMag(3, 0), intMag(3, 0)))
+  val intFlags = Cat(clipped, 0.U(3.W), !clipped && intLost)
+  val (m2, nx2, big2) = quantize(3, 1, 2, integer = false)
+  val (m3, nx3, big3) = quantize(2, 3, 4, integer = false)
+  val fpMag = Mux(e3, m3, m2)
+  val invalid = badScale || nan
+  val over = special || Mux(e3, big3, big2) || fpMag(5)
+  val lost = Mux(e3, nx3, nx2)
+  val fpCode = Mux(invalid, 31.U, Cat(sign, Mux(over, 31.U, fpMag(4, 0))))
+  val fpFlags = Mux(invalid, 16.U, Cat(0.U(2.W), over,
+    !over && lost && fpMag < Mux(e3, 4.U, 8.U), over || lost))
+
+  // Decode the small finite alphabets to their exact normalized 4-bit
+  // significand and exponent. Scale only changes the FP32 exponent.
+  def entry(value: Float): UInt = {
+    val bits = java.lang.Float.floatToRawIntBits(value)
+    val exponent = if (value == 0) 0 else (bits >>> 23) - 127
+    val sig = if (value == 0) 0 else 8 | ((bits >>> 20) & 7)
+    (((exponent & 15) << 4) | sig).U(8.W)
+  }
+  def fpTable(f: Int, bias: Int): UInt = VecInit((0 until 32).map { code =>
+    val exp = code >> f
+    val frac = code & ((1 << f) - 1)
+    entry(Math.scalb((frac + (if (exp == 0) 0 else 1 << f)).toFloat, exp.max(1) - bias - f))
+  })(io.src(4, 0))
+  val intSign = !unsigned && io.src(3)
+  val nibble = io.src(3, 0)
+  val intParts = VecInit((0 until 16).map(i => entry(i.toFloat)))(Mux(intSign, -nibble, nibble))
+  val parts = Mux(fp6, Mux(e3, fpTable(2, 3), fpTable(3, 1)), intParts)
+  val sig = parts(3, 0)
+  val decSign = Mux(fp6, io.src(5), intSign)
+  val decExp = scale.zext +& parts(7, 4).asSInt
+  val decOver = sig.orR && decExp >= 255.S
+  val denorm = Cat(sig, 0.U(5.W)) >> (1.S - decExp).asUInt(2, 0)
+  val expansion = Mux(decExp < 1.S, Cat(0.U(8.W), denorm(7, 0), 0.U(15.W)),
+    Cat(decExp.asUInt(7, 0), sig(2, 0), 0.U(20.W)))
+  val decoded = Mux(badScale, "h7fc00000".U, Cat(decSign,
+    Mux(decOver, "h7f800000".U(31.W), Mux(sig.orR, expansion, 0.U))))
+  val decodedFlags = Mux(badScale, 16.U, Mux(decOver, 5.U, 0.U))
+  val decode = io.mode(1) || io.mode === 9.U
+  io.result := RegEnable(Mux(decode, decoded, Mux(fp6, fpCode, intCode)), io.fire)
+  io.fflags := RegEnable(Mux(decode, decodedFlags, Mux(fp6, fpFlags, intFlags)), io.fire)
 }

@@ -73,6 +73,14 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
         run(6 + fmt, code, 255, 0x7fc00000L, 16)
         run(4 + fmt, bits(x.toFloat), 255, 31, 16)
       }
+      // At scale 2^-127 the first E3M2 midpoint is FP32 subnormal.
+      // The bit immediately below the normalization window breaks the tie.
+      for (sign <- Seq(0, 1)) {
+        val signBit = sign.toLong << 31
+        run(5, signBit | 0x0001ffffL, 0, sign << 5, 3)
+        run(5, signBit | 0x00020000L, 0, sign << 5, 3)
+        run(5, signBit | 0x00020001L, 0, (sign << 5) | 1, 3)
+      }
       for (fmt <- 0 to 1) {
         run(4 + fmt, bits(Float.NaN), 127, 31, 16)
         run(4 + fmt, bits(Float.NegativeInfinity), 127, 63, 5)
