@@ -137,6 +137,10 @@ object BF16Reference {
   /** Native BF16 addition, directly rounded from the exact sum. */
   def addBF16(a: BigInt, b: BigInt, rm: Int): Result =
     fused(a, BigInt("3f80", 16), (b & 65535) << 16, bf16, rm, bf16)
+  def mulBF16(a: BigInt, b: BigInt, rm: Int): Result = {
+    val productSignedZero = if (a.testBit(15) ^ b.testBit(15)) BigInt(1) << 31 else BigInt(0)
+    fused(a, b, productSignedZero, bf16, rm, bf16)
+  }
   def add32(a: BigInt, b: BigInt, rm: Int): Result = fma32(a, BigInt("3f800000", 16), b, rm)
   def mul32(a: BigInt, b: BigInt, rm: Int): Result = {
     val zero = if (a.testBit(31) ^ b.testBit(31)) BigInt(1) << 31 else BigInt(0)

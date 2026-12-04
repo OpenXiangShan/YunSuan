@@ -120,9 +120,10 @@ private class BF16Multiply extends Module {
     (inf || (!zero && overflow)) -> Cat(sign, "h7f80".U(15.W)),
     zero -> Cat(sign, 0.U(15.W))))
   val ordinary = !nan && !inf && !zero
-  // Tininess is decided before rounding: the exact magnitude is below the
-  // smallest normal (exponent <= 0) even when RNE promotes it back up to 2^-126.
-  val tiny = exponent <= 0.S
+  // Round at BF16 precision with unbounded exponent for the tininess test.
+  // At biased exponent 0, 11111111.1... rounds to 1.0000000 at exponent 1
+  // even at the exact tie (the retained significand is odd).
+  val tiny = exponent < 0.S || (exponent === 0.S && !norm(15, 7).andR)
   io.flags := Cat(invalid, false.B, ordinary && overflow,
     ordinary && tiny && inexact, ordinary && (overflow || inexact))
 }
