@@ -2,7 +2,6 @@ package yunsuan.vector.lowparith
 
 import chisel3._
 import chisel3.util._
-import yunsuan.vector.FloatAdderBF16Pipeline
 
 /** Two edges from acceptance to output, II=1. RNE, gradual underflow,
   * canonical NaNs. The host reserves the return port and merges active lanes.
@@ -34,42 +33,29 @@ class BF16Arithmetic(val lanes: Int = 4, val tagWidth: Int = 8) extends Module {
   val request = io.in.bits
   val stageActive = RegEnable(request.active, accept)
   val stageTag = RegEnable(request.tag, accept)
-  val stageMul = RegEnable(request.mul, accept)
   io.out.bits.active := RegEnable(stageActive, advance)
   io.out.bits.tag := RegEnable(stageTag, advance)
   val flags = Wire(Vec(lanes, UInt(5.W)))
 
   for (i <- 0 until lanes) {
-    val a = request.a(i)
-    val b = request.b(i)
-    val add = Module(new FloatAdderBF16Pipeline())
-    add.io.fire := accept && !request.mul && request.active(i)
-    add.io.fp_a := a
-    add.io.fp_b := b
-    add.io.is_sub := false.B
-    add.io.mask := true.B
-    add.io.round_mode := 0.U
-    add.io.op_code := 0.U
-    add.io.fp_aIsFpCanonicalNAN := false.B
-    add.io.fp_bIsFpCanonicalNAN := false.B
-    add.io.maskForReduction := 0.U
-
-    val mul = Module(new BF16Multiply)
-    mul.io.fire := accept && request.mul && request.active(i)
-    mul.io.a := a
-    mul.io.b := b
-    io.out.bits.result(i) := RegEnable(Mux(stageMul, mul.io.result, add.io.fp_c), advance)
-    flags(i) := Mux(stageActive(i), Mux(stageMul, mul.io.flags, add.io.fflags), 0.U)
+    val lane = Module(new SharedBF16Lane)
+    lane.io.fire := accept && request.active(i)
+    lane.io.mul := request.mul
+    lane.io.a := request.a(i)
+    lane.io.b := request.b(i)
+    io.out.bits.result(i) := RegEnable(lane.io.result, advance)
+    flags(i) := Mux(stageActive(i), lane.io.flags, 0.U)
   }
   io.out.bits.flags := RegEnable(flags.reduce(_ | _), advance)
 }
 
-/** Stage one holds the exact 16-bit product. Stage two, before the caller's
-  * return register, aligns to the normal or subnormal quantum and rounds once.
+/** Add and multiply both deliver a 16-bit magnitude with an associated
+  * exponent to the shared normalization, RNE and exception stage.
   */
-private class BF16Multiply extends Module {
+private class SharedBF16Lane extends Module {
   val io = IO(new Bundle {
     val fire = Input(Bool())
+    val mul = Input(Bool())
     val a = Input(UInt(16.W))
     val b = Input(UInt(16.W))
     val result = Output(UInt(16.W))
@@ -87,19 +73,38 @@ private class BF16Multiply extends Module {
   val bInf = eb.andR && !fb.orR
   val aZero = !a(14, 0).orR
   val bZero = !b(14, 0).orR
-  val invalidProduct = (aInf && bZero) || (bInf && aZero)
-  val invalid = RegEnable((aNaN && !fa(6)) || (bNaN && !fb(6)) || invalidProduct, io.fire)
-  val nan = RegEnable(aNaN || bNaN || invalidProduct, io.fire)
+  val signsDiffer = a(15) ^ b(15)
+  val invalidOperation = Mux(io.mul, (aInf && bZero) || (bInf && aZero), aInf && bInf && signsDiffer)
+  val invalid = RegEnable((aNaN && !fa(6)) || (bNaN && !fb(6)) || invalidOperation, io.fire)
+  val nan = RegEnable(aNaN || bNaN || invalidOperation, io.fire)
   val inf = RegEnable(aInf || bInf, io.fire)
-  val zero = RegEnable(aZero || bZero, io.fire)
-  val sign = RegEnable(a(15) ^ b(15), io.fire)
-  val product = RegEnable(Cat(ea.orR, fa) * Cat(eb.orR, fb), io.fire)
-  val eSum = RegEnable(Mux(ea.orR, ea, 1.U) +& Mux(eb.orR, eb, 1.U), io.fire)
 
-  // q = product * 2^(eSum - 268). Normalize its leading one to bit 15.
-  val leadingZeros = PriorityEncoder(Reverse(product))
-  val norm = (product << leadingZeros)(15, 0)
-  val exponent = eSum.zext - 126.S(11.W) - leadingZeros.zext
+  val sigA = Cat(ea.orR, fa)
+  val sigB = Cat(eb.orR, fb)
+  val expA = Mux(ea.orR, ea, 1.U)
+  val expB = Mux(eb.orR, eb, 1.U)
+  val aBigger = a(14, 0) >= b(14, 0)
+  val high = Cat(Mux(aBigger, sigA, sigB), 0.U(7.W))
+  val low = Cat(Mux(aBigger, sigB, sigA), 0.U(7.W))
+  val highExp = Mux(aBigger, expA, expB)
+  val distance = highExp - Mux(aBigger, expB, expA)
+  // Sticky bit participates in subtraction. Cancellation for exponent
+  // distances 0 or 1 is exact because the significands have seven low zeros.
+  val capped = Mux(distance >= 15.U, 15.U, distance(3, 0))
+  val aligned = low >> capped
+  val lost = ((~((~0.U(15.W)) << capped))(14, 0) & low).orR
+  val lowJam = aligned | lost
+  val sum = Mux(signsDiffer, high - lowJam, high +& lowJam)
+  val magnitude = RegEnable(Mux(io.mul, sigA * sigB, sum), io.fire)
+  val baseExponent = RegEnable(Mux(io.mul,
+    (expA +& expB).zext - 126.S(11.W), (highExp +& 1.U).zext), io.fire)
+  val cancel = signsDiffer && a(14, 0) === b(14, 0)
+  val sign = RegEnable(Mux(io.mul, signsDiffer, !cancel && Mux(aBigger, a(15), b(15))), io.fire)
+  val zero = !magnitude.orR
+
+  val leadingZeros = PriorityEncoder(Reverse(magnitude))
+  val norm = (magnitude << leadingZeros)(15, 0)
+  val exponent = baseExponent - leadingZeros.zext
   // shift is 1..8 for normals/subnormals near the boundary. For shift >=9
   // the retained field and guard are zero; preserve the discarded bits in NX.
   val denormDistance = 1.S(11.W) - exponent
