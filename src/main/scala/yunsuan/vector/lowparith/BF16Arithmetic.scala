@@ -105,18 +105,21 @@ private class SharedBF16Lane extends Module {
   val leadingZeros = PriorityEncoder(Reverse(magnitude))
   val norm = (magnitude << leadingZeros)(15, 0)
   val exponent = baseExponent - leadingZeros.zext
-  // shift is 1..8 for normals/subnormals near the boundary. For shift >=9
-  // the retained field and guard are zero; preserve the discarded bits in NX.
-  val denormDistance = 1.S(11.W) - exponent
-  val shift = Mux(exponent < 1.S, Mux(denormDistance >= 9.S, 9.U, denormDistance.asUInt(3, 0)), 0.U)
-  val shifted = norm >> shift
-  val discarded = ((~((~0.U(16.W)) << shift))(15, 0) & norm).orR
-  val sticky = shifted(6, 0).orR || discarded
-  val guard = shifted(7)
-  val rounded = shifted(15, 8) +& (guard && (sticky || shifted(8)))
-  val roundedExponent = Mux(exponent < 1.S,
+  // For a subnormal the left normalization and the subsequent right shift
+  // cancel to a net shift of baseExponent - 1. Place the binary point eight
+  // bits higher so even the guard at baseExponent = -7 needs only a left shift.
+  val subnormal = baseExponent <= leadingZeros.zext
+  val belowGuard = baseExponent < (-7).S
+  val window = (magnitude << (baseExponent + 7.S).asUInt(4, 0))(23, 0)
+  val subSig = Mux(belowGuard, 0.U, window(23, 15))
+  val sig = Mux(subnormal, subSig, norm(15, 7))
+  val sticky = Mux(subnormal, belowGuard || window(14, 0).orR, norm(6, 0).orR)
+  val guard = sig(0)
+  val rounded = sig(8, 1) +& (guard && (sticky || sig(1)))
+  val roundedExponent = Mux(subnormal,
     rounded(7).asUInt.zext, exponent + rounded(8).asUInt.zext)
-  val overflow = roundedExponent >= 255.S
+  // At exponent 254 an all-ones significand plus guard rounds up even at a tie.
+  val overflow = exponent >= 255.S || (exponent === 254.S && norm(15, 7).andR)
   val fraction = rounded(6, 0)
   val inexact = guard || sticky
   val finite = Cat(sign, roundedExponent.asUInt(7, 0), fraction)
