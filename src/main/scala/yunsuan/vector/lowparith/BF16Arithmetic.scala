@@ -84,17 +84,28 @@ private class SharedBF16Lane extends Module {
   val expA = Mux(ea.orR, ea, 1.U)
   val expB = Mux(eb.orR, eb, 1.U)
   val aBigger = a(14, 0) >= b(14, 0)
-  val high = Cat(Mux(aBigger, sigA, sigB), 0.U(7.W))
-  val low = Cat(Mux(aBigger, sigB, sigA), 0.U(7.W))
+  val high = Mux(aBigger, sigA, sigB)
+  val low = Mux(aBigger, sigB, sigA)
   val highExp = Mux(aBigger, expA, expB)
-  val distance = highExp - Mux(aBigger, expB, expA)
-  // Sticky bit participates in subtraction. Cancellation for exponent
-  // distances 0 or 1 is exact because the significands have seven low zeros.
-  val capped = Mux(distance >= 15.U, 15.U, distance(3, 0))
-  val aligned = low >> capped
-  val lost = ((~((~0.U(15.W)) << capped))(14, 0) & low).orR
-  val lowJam = aligned | lost
-  val sum = Mux(signsDiffer, high - lowJam, high +& lowJam)
+  // Decode the signed exponent gap in parallel with significand ordering.
+  // abs(gap) >= 14 leaves at most the jam bit of the smaller operand.
+  val gap = expA.zext - expB.zext
+  val shifts = (0 until 14).map { d =>
+    val hit = if (d == 0) gap === 0.S else gap === d.S || gap === (-d).S
+    val shifted = Cat(low, 0.U(7.W)) >> d
+    val lost = if (d > 7) low(d - 8, 0).orR else false.B
+    hit -> (shifted | lost).pad(15)
+  }
+  val far = gap >= 14.S || gap <= (-14).S
+  val lowJam = Mux1H(shifts :+ (far -> Cat(0.U(14.W), low.orR)))
+
+  // The larger operand ends in seven zeros. Only a nonzero low remainder
+  // can borrow across this boundary; addition never carries across it.
+  val upper = lowJam(14, 7)
+  val lower = lowJam(6, 0)
+  val difference = high + ~upper + !lower.orR
+  val top = Mux(signsDiffer, difference, high +& upper)
+  val sum = Cat(top, Mux(signsDiffer, -lower, lower))
   val magnitude = RegEnable(Mux(io.mul, sigA * sigB, sum), io.fire)
   val baseExponent = RegEnable(Mux(io.mul,
     (expA +& expB).zext - 126.S(11.W), (highExp +& 1.U).zext), io.fire)
