@@ -150,34 +150,25 @@ class FP32ToInt8(signed: Boolean = true, pipeline: Boolean = false) extends Modu
   val isInfNext = expIsOnes && !fracNotZero
   val isNaNNext = expIsOnes && fracNotZero
 
-  val subnormalLzc = CLZ(frac)
-  val normalizedSubnormal = (Cat(0.U(1.W), frac) << (subnormalLzc + 1.U))(23, 0)
-  val normalizedSigNext = Mux(expIsZero, normalizedSubnormal, Cat(1.U(1.W), frac))
-  val sourceExpNext = Wire(SInt(12.W))
-  sourceExpNext := Mux(
-    expIsZero,
-    (-127).S(12.W) - Cat(0.U(7.W), subnormalLzc).asSInt,
-    Cat(0.U(4.W), exp).asSInt - 127.S(12.W)
-  )
-
-
-  // Optional real arithmetic boundary: prepared value and matching controls.
+  // Only magnitudes in [0.5, 256) need individual bits. Below 0.5 a
+  // nonzero input contributes only sticky (including every subnormal).
+  // Above the window NV overrides rounding. Keep the 0.5 tie at exp=126.
+  val sig = Cat(1.U(1.W), frac)
+  val windows = (0 to 8).map { n =>
+    val low = 23 - n
+    (exp === (126 + n).U) -> Cat(sig(23, low).pad(9), sig(low - 1, 0).orR)
+  }
+  val aligned = Mux1H(windows)
   def stage[T <: Data](value: T): T = if (pipeline) RegEnable(value, io.fire.get) else value
   val sign = stage(signNext)
-  val normalizedSig = stage(normalizedSigNext)
-  val sourceExp = stage(sourceExpNext)
+  val withRound = stage(aligned(9, 1))
+  val sticky = stage(aligned(0) || (exp < 126.U && !isZeroNext))
+  val exponentOverflow = stage(exp > 134.U)
   val isZero = stage(isZeroNext)
   val isInf = stage(isInfNext)
   val isNaN = stage(isNaNNext)
   val stageRm = stage(io.rm)
 
-  val shiftSigned = 23.S(12.W) - sourceExp
-  val shift = Mux(
-    shiftSigned > 31.S,
-    31.U(5.W),
-    Mux(shiftSigned < 1.S, 1.U(5.W), shiftSigned.asUInt(4, 0))
-  )
-  val (withRound, sticky) = ShiftRightJam(normalizedSig, shift - 1.U)
   val rounder = Module(new RoundingUnit(9))
   rounder.io.in := Cat(0.U(1.W), withRound(8, 1))
   rounder.io.roundIn := withRound(0)
@@ -187,7 +178,6 @@ class FP32ToInt8(signed: Boolean = true, pipeline: Boolean = false) extends Modu
 
   val roundedMagnitude = rounder.io.in +& rounder.io.r_up.asUInt
   val magnitudeLimit = if (signed) Mux(sign, 128.U, 127.U) else 255.U
-  val exponentOverflow = sourceExp > 7.S
   // A negative fraction that rounds to zero is valid for unsigned conversion.
   // A negative nonzero rounded integer saturates to zero and raises NV.
   val negativeUnsigned = !signed.B && sign && roundedMagnitude.orR
