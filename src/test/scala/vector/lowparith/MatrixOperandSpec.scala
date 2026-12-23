@@ -3,7 +3,7 @@ package yunsuan.vector.lowparith
 import chisel3._
 import chiseltest._
 import org.scalatest.flatspec.AnyFlatSpec
-import yunsuan.vector.cvt.MatrixOperandConvert
+import yunsuan.vector.cvt.SharedFiniteConvert
 
 class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
   private def bits(x: Float): Long = java.lang.Float.floatToIntBits(x).toLong & 0xffffffffL
@@ -16,8 +16,9 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
     if ((code & 32) == 0) abs else -abs
   }
 
-  "MatrixOperandConvert" should "convert every finite code and round ties at format boundaries" in {
-    test(new MatrixOperandConvert).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
+  "SharedFiniteConvert" should "convert matrix operands and round ties at format boundaries" in {
+    test(new SharedFiniteConvert).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
+      d.io.e2m1.poke(false.B)
       def run(mode: Int, input: Long, factor: Int, result: Long, flags: Int): Unit = {
         d.io.mode.poke(mode.U)
         d.io.src.poke(input.U)

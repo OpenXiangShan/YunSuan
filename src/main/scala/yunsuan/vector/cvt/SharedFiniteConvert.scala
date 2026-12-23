@@ -3,13 +3,15 @@ package yunsuan.vector.cvt
 import chisel3._
 import chisel3.util._
 
-/** One RNE conversion lane. Modes 0..3 encode/decode INT4/UINT4, 4..7
+/** E2M1 and matrix formats share a finite-format RNE datapath. When e2m1 is true, mode 0 encodes and mode 2 decodes.
+  * Otherwise modes 0..3 encode/decode INT4/UINT4, 4..7
   * encode/decode MX E2M3/E3M2, and 8/9 encode/decode scaled INT4.
   * One fire captures one result. Scale is the separate UE8M0 byte.
   */
-class MatrixOperandConvert extends Module {
+class SharedFiniteConvert extends Module {
   val io = IO(new Bundle {
     val fire = Input(Bool())
+    val e2m1 = Input(Bool())
     val mode = Input(UInt(4.W))
     val src = Input(UInt(32.W))
     val factor = Input(UInt(8.W))
@@ -20,7 +22,7 @@ class MatrixOperandConvert extends Module {
   val fp6 = io.mode(2)
   val e3 = io.mode(0)
   val unsigned = io.mode === 1.U || io.mode === 3.U
-  val scaled = fp6 || io.mode(3)
+  val scaled = io.e2m1 || fp6 || io.mode(3)
   val scale = Mux(scaled, io.factor, 127.U)
   val badScale = scaled && io.factor.andR
 
@@ -68,13 +70,16 @@ class MatrixOperandConvert extends Module {
   val intFlags = Cat(clipped, 0.U(3.W), !clipped && intLost)
   val (m2, nx2, big2) = quantize(3, 1, 2, integer = false)
   val (m3, nx3, big3) = quantize(2, 3, 4, integer = false)
-  val fpMag = Mux(e3, m3, m2)
+  val (m4, nx4, big4) = quantize(1, 1, 2, integer = false)
+  val fpMag = Mux(io.e2m1, m4, Mux(e3, m3, m2))
   val invalid = badScale || nan
-  val over = special || Mux(e3, big3, big2) || fpMag(5)
-  val lost = Mux(e3, nx3, nx2)
-  val fpCode = Mux(invalid, 31.U, Cat(sign, Mux(over, 31.U, fpMag(4, 0))))
+  val over = special || Mux(io.e2m1, big4 || fpMag(3), Mux(e3, big3, big2) || fpMag(5))
+  val lost = Mux(io.e2m1, nx4, Mux(e3, nx3, nx2))
+  val fp6Code = Mux(invalid, 31.U, Cat(sign, Mux(over, 31.U, fpMag(4, 0))))
+  val fp4Code = Mux(invalid, 7.U, Cat(sign, Mux(over, 7.U, fpMag(2, 0))))
+  val fpCode = Mux(io.e2m1, fp4Code, fp6Code)
   val fpFlags = Mux(invalid, 16.U, Cat(0.U(2.W), over,
-    !over && lost && fpMag < Mux(e3, 4.U, 8.U), over || lost))
+    !over && lost && fpMag < Mux(io.e2m1, 2.U, Mux(e3, 4.U, 8.U)), over || lost))
 
   // Decode the small finite alphabets to their exact normalized 4-bit
   // significand and exponent. Scale only changes the FP32 exponent.
@@ -92,9 +97,14 @@ class MatrixOperandConvert extends Module {
   val intSign = !unsigned && io.src(3)
   val nibble = io.src(3, 0)
   val intParts = VecInit((0 until 16).map(i => entry(i.toFloat)))(Mux(intSign, -nibble, nibble))
-  val parts = Mux(fp6, Mux(e3, fpTable(2, 3), fpTable(3, 1)), intParts)
+  val fp4Parts = VecInit((0 until 8).map { code =>
+    val exponent = code >> 1
+    val fraction = code & 1
+    entry(Math.scalb((fraction + (if (exponent == 0) 0 else 2)).toFloat, exponent.max(1) - 2))
+  })(io.src(2, 0))
+  val parts = Mux(io.e2m1, fp4Parts, Mux(fp6, Mux(e3, fpTable(2, 3), fpTable(3, 1)), intParts))
   val sig = parts(3, 0)
-  val decSign = Mux(fp6, io.src(5), intSign)
+  val decSign = Mux(io.e2m1, io.src(3), Mux(fp6, io.src(5), intSign))
   val decExp = scale.zext +& parts(7, 4).asSInt
   val decOver = sig.orR && decExp >= 255.S
   val denorm = Cat(sig, 0.U(5.W)) >> (1.S - decExp).asUInt(2, 0)
@@ -104,6 +114,6 @@ class MatrixOperandConvert extends Module {
     Mux(decOver, "h7f800000".U(31.W), Mux(sig.orR, expansion, 0.U))))
   val decodedFlags = Mux(badScale, 16.U, Mux(decOver, 5.U, 0.U))
   val decode = io.mode(1) || io.mode === 9.U
-  io.result := RegEnable(Mux(decode, decoded, Mux(fp6, fpCode, intCode)), io.fire)
-  io.fflags := RegEnable(Mux(decode, decodedFlags, Mux(fp6, fpFlags, intFlags)), io.fire)
+  io.result := RegEnable(Mux(decode, decoded, Mux(io.e2m1 || fp6, fpCode, intCode)), io.fire)
+  io.fflags := RegEnable(Mux(decode, decodedFlags, Mux(io.e2m1 || fp6, fpFlags, intFlags)), io.fire)
 }

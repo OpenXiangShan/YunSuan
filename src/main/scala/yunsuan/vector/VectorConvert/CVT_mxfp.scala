@@ -4,7 +4,7 @@ import chisel3._
 import chisel3.util._
 import yunsuan.util.GatedValidRegNext
 import yunsuan.vector.VectorConvert.RoundingModle._
-import yunsuan.vector.VectorConvert.util.{CLZ, RoundingUnit, ShiftRightJam}
+import yunsuan.vector.VectorConvert.util.{CLZ, RoundingUnit}
 
 class FP32ToMXFPFormat(
   expWidth: Int,
@@ -45,14 +45,9 @@ class FP32ToMXFPFormat(
   val subnormalLzc = CLZ(frac)
   val normalizedSubnormal = (Cat(0.U(1.W), frac) << (subnormalLzc + 1.U))(23, 0)
   val normalizedSigNext = Mux(expIsZero, normalizedSubnormal, Cat(1.U(1.W), frac))
-  val sourceExp = Wire(SInt(12.W))
-  sourceExp := Mux(
-    expIsZero,
-    (-127).S(12.W) - Cat(0.U(7.W), subnormalLzc).asSInt,
-    Cat(0.U(4.W), exp).asSInt - 127.S(12.W)
-  )
-  val scaledExpNext = Wire(SInt(12.W))
-  scaledExpNext := sourceExp - Cat(0.U(4.W), io.factor).asSInt + 127.S(12.W)
+  // FP32 and UE8M0 have the same bias. In biased units a subnormal's
+  // exponent is -LZC(frac); [-23 - 255, 255] fits in ten signed bits.
+  val scaledExpNext = Mux(expIsZero, -subnormalLzc.zext, exp.zext) -& io.factor.zext
 
   // Optional real arithmetic boundary: prepared value and matching controls.
   def stage[T <: Data](value: T): T = if (pipeline) RegEnable(value, io.fire.get) else value
@@ -83,14 +78,21 @@ class FP32ToMXFPFormat(
     (normalExp === maxFiniteExp.S(12.W) && normalFrac > maxFiniteFrac.U)
   val normalPayload = sign ## normalExp.asUInt(expWidth - 1, 0) ## normalFrac
 
-  val subShiftSigned = (23 + minNormalExp - fracWidth).S(12.W) - scaledExp
-  val subShift = Mux(subShiftSigned > 31.S, 31.U(5.W),
-    Mux(subShiftSigned < 1.S, 1.U(5.W), subShiftSigned.asUInt(4, 0)))
-  val (subWithRound, subSticky) = ShiftRightJam(normalizedSig, subShift - 1.U)
+  // Only fracWidth+1 exponent distances can put a nonzero bit in the
+  // retained fraction or round bit. Deeper underflow still contributes
+  // sticky for directed rounding and NX. Build each window in parallel.
+  val subWindows = (1 to fracWidth + 1).map { distance =>
+    val roundBit = 22 - fracWidth + distance
+    val kept = normalizedSig(23, roundBit).pad(fracWidth + 1)
+    val sticky = normalizedSig(roundBit - 1, 0).orR
+    (scaledExp === (minNormalExp - distance).S) -> Cat(kept, sticky)
+  }
+  val tiny = scaledExp < (minNormalExp - fracWidth - 1).S
+  val subBits = Mux1H(subWindows :+ (tiny -> Cat(0.U((fracWidth + 1).W), normalizedSig.orR)))
   val subRounder = Module(new RoundingUnit(fracWidth))
-  subRounder.io.in := subWithRound(fracWidth, 1)
-  subRounder.io.roundIn := subWithRound(0)
-  subRounder.io.stickyIn := subSticky
+  subRounder.io.in := subBits(fracWidth + 1, 2)
+  subRounder.io.roundIn := subBits(1)
+  subRounder.io.stickyIn := subBits(0)
   subRounder.io.signIn := sign
   subRounder.io.rm := stageRm
   val subRounded = subRounder.io.in +& subRounder.io.r_up.asUInt
