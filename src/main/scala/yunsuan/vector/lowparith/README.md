@@ -9,11 +9,15 @@ consumers belong to the host.
 |---|---|---|
 | `BF16Arithmetic` | Two BF16 vectors, add or multiply, lane mask and tag. Results are BF16. Only active lanes contribute flags. The existing BF16 adder supplies the add path. | Fixed two rising edges from sampling, one request per edge, flush kills in-flight work. |
 | `PackedE4M3Product` | Sixteen packed E4M3FN pairs produce individual FP32 products; the host performs accumulation. | Sixteen-lane implementation accepts one group per edge when writeback is ready. |
-| `MatrixBlockDot` | A command binds two UE8M0 scales and the previous FP32 sum. The following beats carry packed element pairs and active lanes. Returns one FP32 value and accrued flags for this block. | One block in flight. Each data handshake consumes up to `lanes` pairs, followed by scale application and an FP32 add. |
+| `MatrixBlockDot` | A command binds a format, two scale bytes and an FP32 seed. The following beats carry packed element pairs and active lanes. Returns one FP32 value and accrued flags for this block. | One block in flight. Each data handshake consumes up to `lanes` pairs, followed by scale application and an FP32 add. |
 
-The G32 matrix dot accepts packed MXINT4 or byte-padded MXFP6 E2M3/E3M2.
-It rounds the exact block sum to FP32, multiplies by each scale, then adds the
-previous block's seed, with separate FP32 rounding at each step.
+G32 uses UE8M0 scales for E2M1, signed INT4 (`mxInt4` = q, `mxInt4Q2` = q/4),
+byte-padded FP6 E2M3/E3M2 and FP8 E4M3FN/E5M2. G16 NVFP4 uses E2M1 and
+unsigned E4M3 scales (ignore bit 7). The low nibble comes first. Send all
+beats of one group, masking unused pairs. The exact finite sum rounds to
+FP32, then scale A, scale W and seed are applied in order with FP32 RNE.
+For NVFP4 the intermediate products fit exactly. This is a block reduction;
+it need not match an MMA that rounds in a different order.
 
 ### Reproduce
 
