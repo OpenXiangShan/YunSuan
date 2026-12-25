@@ -4,7 +4,7 @@ import chisel3._
 import chisel3.util._
 
 object BlockDotFormat extends ChiselEnum {
-  val mxInt4, mxE2M3, mxE3M2 = Value
+  val mxInt4, mxE2M3, mxE3M2, nvFp4, mxFp4, mxInt4Q2, mxE5M2, mxE4M3 = Value
 }
 
 class BlockDotCommand extends Bundle {
@@ -14,13 +14,13 @@ class BlockDotCommand extends Bundle {
 }
 
 class BlockDotBeat(val lanes: Int) extends Bundle {
-  // FP6 operands use one byte per lane; INT4 operands use one nibble.
+  // FP6 and FP8 use one byte per lane; INT4 and E2M1 use one nibble.
   val a = UInt((8 * lanes).W)
   val w = UInt((8 * lanes).W)
   val mask = UInt(lanes.W)
 }
 
-/** One command owns all following beats through the G32 boundary.
+/** One command owns one group (NVFP4: 16 elements, MX: 32).
   * Masked lanes contribute +0. Flush discards the block, result and flags.
   * Scale multiplies and the final addition each round independently to FP32.
   */
@@ -36,13 +36,17 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
     val flush = Input(Bool())
   })
 
-  // Integer unit is 2^-8 for a product. All legal G32 partial sums fit
-  // exactly in 24 signed bits (the largest magnitude is 32 * 28^2 * 256).
-  val idle :: collect :: drain :: normalizeDot :: scaleFirst :: scaleSecond :: scaleRound :: alignSeed :: addSeed :: normalizeSeed :: packSeed :: result :: Nil = Enum(12)
+  // A finite E5M2 product is an integer multiple of 2^-32. A G32 sum
+  // is bounded by 32 * 57344^2 < 2^37. Keep the dot exact even across
+  // cancellation; narrow formats use the same tree with a 2^-8 unit.
+  private val sumBits = 70
+  val Seq(idle, collect, drain, finishDot, absDot, countZeros, shiftDot, roundDot,
+    scaleFirst, scaleSecond, scaleRound, alignSeed, addSeed, normalizeSeed, packSeed, result) = Enum(16)
   val state = RegInit(idle)
   val command = RegEnable(io.cmd.bits, io.cmd.fire)
   val remaining = Reg(UInt(log2Ceil(32 / lanes + 1).W))
-  val total = Reg(SInt(24.W))
+  val total = Reg(SInt(sumBits.W))
+  val hasNaN, invalidProduct, positiveInf, negativeInf = Reg(Bool())
   val value = Reg(UInt(32.W))
   val flags = Reg(UInt(5.W))
   io.cmd.ready := state === idle && !io.flush
@@ -52,54 +56,107 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
   io.out.bits.fflags := flags
 
   when(io.cmd.fire) {
-    remaining := (32 / lanes).U
+    remaining := Mux(io.cmd.bits.format === BlockDotFormat.nvFp4, ((16 + lanes - 1) / lanes).U, (32 / lanes).U)
     total := 0.S
+    hasNaN := false.B
+    invalidProduct := false.B
+    positiveInf := false.B
+    negativeInf := false.B
     flags := 0.U
     state := collect
   }
-  val int4 = command.format === BlockDotFormat.mxInt4
+  val q2 = command.format === BlockDotFormat.mxInt4Q2
+  val int4 = command.format === BlockDotFormat.mxInt4 || q2
   val e2 = command.format === BlockDotFormat.mxE2M3
+  val nv = command.format === BlockDotFormat.nvFp4
+  val fp4 = nv || command.format === BlockDotFormat.mxFp4
+  val e5 = command.format === BlockDotFormat.mxE5M2
+  val fp8 = e5 || command.format === BlockDotFormat.mxE4M3
   def operand(bits: UInt, i: Int): (Bool, UInt, UInt) = {
     val byte = bits(8*i+7, 8*i)
     val nibble = bits(4*i+3, 4*i)
-    val exp = Mux(e2, byte(4,3), byte(4,2))
-    val sig = Mux(e2, Cat(exp.orR, byte(2,0)), Cat(exp.orR, byte(1,0)))
-    // In units of 1/16: E2M3 sig << max(exp,1); E3M2 sig << (max(exp,1)-1).
-    val shift = Mux(int4, 4.U, Mux(exp.orR, exp, 1.U) - !e2)
-    (Mux(int4,nibble(3),byte(5)), Mux(int4,Mux(nibble(3), -nibble, nibble),sig), shift)
+    val exp = Mux(fp8, Mux(e5, byte(6,2), byte(6,3)),
+      Mux(fp4, nibble(2,1), Mux(e2, byte(4,3), byte(4,2))))
+    val sig = Mux(fp4, Cat(exp.orR, nibble(0)), Mux(e2 || (fp8 && !e5),
+      Cat(exp.orR, byte(2,0)), Cat(exp.orR, byte(1,0))))
+    // Fractional bits per operand: 16 for FP8, 4 otherwise.
+    val offset = Mux(fp8, Mux(e5, 0.U, 7.U), Mux(fp4, 3.U, e2.asUInt))
+    val shift = Mux(int4, Mux(q2, 2.U, 4.U), Mux(exp.orR, exp - 1.U, 0.U) + offset)
+    val sign = Mux(fp8, byte(7), Mux(int4 || fp4, nibble(3), byte(5)))
+    (sign, Mux(int4, Mux(nibble(3), -nibble, nibble), sig), shift)
   }
   def validAfter(fire: Bool): Bool = RegNext(fire && !io.flush, false.B)
   val decoded = validAfter(io.in.fire)
-  val shifted = validAfter(decoded)
-  val summed = validAfter(shifted)
   val lastDecoded = validAfter(io.in.fire && remaining === 1.U)
-  val lastShifted = validAfter(lastDecoded)
-  val lastSummed = validAfter(lastShifted)
+  val exceptional = Wire(Vec(lanes, UInt(4.W)))
   val terms = (0 until lanes).map { i =>
     val (as, a, ax) = operand(io.in.bits.a, i)
     val (bs, b, bx) = operand(io.in.bits.w, i)
-    val product = RegEnable(a*b, io.in.fire)
+    val active = io.in.bits.mask(i) && (if (i >= 16) !nv else true.B)
+    val x = io.in.bits.a(8*i+6, 8*i)
+    val y = io.in.bits.w(8*i+6, 8*i)
+    val nan = Mux(e5, x > 124.U || y > 124.U, x.andR || y.andR)
+    val invalid = e5 && (x === 125.U || y === 125.U ||
+      (x === 124.U && !y.orR) || (y === 124.U && !x.orR))
+    val inf = e5 && !nan && !invalid && (x === 124.U || y === 124.U)
+    exceptional(i) := Mux(active && fp8, Cat(nan, invalid, inf && !(as ^ bs), inf && (as ^ bs)), 0.U)
+    val magnitude = (a*b).zext
+    val signed = RegEnable(Mux(!active, 0.S, Mux(as ^ bs, -magnitude, magnitude)), io.in.fire)
     val shift = RegEnable(ax +& bx, io.in.fire)
-    val negative = RegEnable(as ^ bs, io.in.fire)
-    val enabled = RegEnable(io.in.bits.mask(i), io.in.fire)
-    // Each absolute product is at most (28 * 16)^2 = 200704.
-    val magnitude = (product << shift)(17,0).zext
-    RegEnable(Mux(!enabled, 0.S, Mux(negative, -magnitude, magnitude)), decoded)
+    RegEnable((signed << shift)(sumBits-1, 0).asSInt, decoded)
   }
-  val beatSum = RegEnable(VecInit(terms).reduceTree(_ +& _), shifted)
+  // Register each level. Flush also cancels in-flight valid/last markers.
+  def reduce(xs: Seq[SInt], fire: Bool, last: Bool): (SInt, Bool, Bool) = {
+    if (xs.length == 1) (xs.head, fire, last)
+    else reduce(xs.grouped(2).map(pair => RegEnable(pair.head + pair.last, fire)).toSeq,
+      validAfter(fire), validAfter(last))
+  }
+  val (beatSum, summed, lastSummed) = reduce(terms, validAfter(decoded), validAfter(lastDecoded))
   when(io.in.fire) {
+    val ex = exceptional.reduce(_ | _)
+    hasNaN := hasNaN || ex(3)
+    invalidProduct := invalidProduct || ex(2)
+    positiveInf := positiveInf || ex(1)
+    negativeInf := negativeInf || ex(0)
     remaining := remaining - 1.U
     when(remaining === 1.U) { state := drain }
   }
   when(summed) { total := total + beatSum }
-  when(lastSummed) { state := normalizeDot }
+  when(lastSummed) { state := finishDot }
 
-  val absDot = Mux(total < 0.S, -total, total).asUInt
-  val dotLeading = PriorityEncoder(Reverse(absDot))
-  when(state === normalizeDot) {
-    val exp = 142.U(8.W) - dotLeading  // 127 + 23 - 8
-    value := Mux(absDot.orR, Cat(total < 0.S, exp, (absDot << dotLeading)(22,0)), 0.U)
-    state := scaleFirst
+  // Unsigned E4M3 scales ignore bit 7. A G16 sum in quarter units fits
+  // in 13 signed bits; both 4-bit scale significands still fit before RNE.
+  def nvSig(s: UInt): UInt = Cat(s(6,3).orR, s(2,0))
+  def nvExp(s: UInt): UInt = Mux(s(6,3).orR, s(6,3), 1.U)
+  val nvProduct = RegEnable(nvSig(command.scaleA) * nvSig(command.scaleW), io.in.fire)
+  val nvBias = nvExp(command.scaleA) +& nvExp(command.scaleW)
+  val nvNaN = nv && (command.scaleA(6,0).andR || command.scaleW(6,0).andR)
+  val invalidDot = invalidProduct || (positiveInf && negativeInf)
+  val dotNaN = hasNaN || invalidDot || nvNaN
+  // A zero NV scale can turn a negative, nonzero sum into -0.
+  val dotSign = RegEnable(total < 0.S, state === finishDot)
+  when(state === finishDot) {
+    when(nv) { total := total(18,6).asSInt * nvProduct.zext }
+    state := absDot
+  }
+  val magnitude = RegEnable(Mux(total < 0.S, -total, total).asUInt, state === absDot)
+  val zeros = RegEnable(PriorityEncoder(Reverse(magnitude)), state === countZeros)
+  val aligned = RegEnable((magnitude << zeros)(sumBits-1,0), state === shiftDot)
+  when(state === absDot) { state := countZeros }
+  when(state === countZeros) { state := shiftDot }
+  when(state === shiftDot) { state := roundDot }
+  when(state === roundDot) {
+    val specialDot = dotNaN || positiveInf || negativeInf
+    val inf = Cat(negativeInf, "h7f800000".U(31.W))
+    val unitBias = Mux(nv, 174.U(8.W) + nvBias, Mux(fp8, 164.U(8.W), 188.U(8.W)))
+    val guard = aligned(45)
+    val sticky = aligned(44,0).orR
+    val rounded = aligned(69,46) +& (guard && (sticky || aligned(46)))
+    val exp = unitBias - zeros + rounded(24)
+    val finite = Cat(dotSign, Mux(magnitude.orR, Cat(exp, rounded(22,0)), 0.U(31.W)))
+    value := Mux(specialDot, Mux(dotNaN, "h7fc00000".U, inf), finite)
+    flags := Cat(invalidDot, 0.U(3.W), !specialDot && (guard || sticky))
+    state := Mux(nv, alignSeed, scaleFirst)
   }
 
   // Scaling by UE8M0 changes only the exponent unless the result is subnormal.
@@ -143,7 +200,9 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
       special -> specialWord, overflow -> Cat(scaleSign, "h7f800000".U(31.W)),
       sub -> Cat(scaleSign, 0.U(7.W), scaleRounded)))
     when(!special) {
-      flags := flags | Cat(0.U(2.W), overflow, scaleNX && !scaleRounded(23), overflow || scaleNX)
+      // A power-of-two scale leaves the normalized FP32 significand exact.
+      // An inexact subnormal shift is tiny even if RNE carries into minNormal.
+      flags := flags | Cat(0.U(2.W), overflow, scaleNX, overflow || scaleNX)
     }
     state := Mux(firstScale, scaleSecond, alignSeed)
   }

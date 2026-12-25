@@ -5,7 +5,8 @@ import chisel3.util._
 
 /** E2M1 and matrix formats share a finite-format RNE datapath. When e2m1 is true, mode 0 encodes and mode 2 decodes.
   * Otherwise modes 0..3 encode/decode INT4/UINT4, 4..7
-  * encode/decode MX E2M3/E3M2, and 8/9 encode/decode scaled INT4.
+  * encode/decode MX E2M3/E3M2, 8/9 encode/decode scaled signed q,
+  * and 10/11 encode/decode the AME MXINT4 value q/4.
   * One fire captures one result. Scale is the separate UE8M0 byte.
   */
 class SharedFiniteConvert extends Module {
@@ -23,7 +24,9 @@ class SharedFiniteConvert extends Module {
   val e3 = io.mode(0)
   val unsigned = io.mode === 1.U || io.mode === 3.U
   val scaled = io.e2m1 || fp6 || io.mode(3)
-  val scale = Mux(scaled, io.factor, 127.U)
+  // Keep the effective exponent signed: codes 0 and 1 are legal. Check
+  // the reserved code against the original byte before the Q2 adjustment.
+  val scale = Mux(scaled, io.factor, 127.U).zext - Mux(io.mode(3) && io.mode(1), 2.S, 0.S)
   val badScale = scaled && io.factor.andR
 
   // At the smallest scale a FP32 subnormal has magnitude < 2. After
@@ -36,7 +39,7 @@ class SharedFiniteConvert extends Module {
   val prefix = head(10, 4)
   val shift = Mux(prefix.orR, PriorityEncoder(Reverse(prefix)), 7.U)
   val normalized = (head << shift)(10, 0)
-  val relExp = Mux(exp.orR, exp, 1.U).zext -& scale.zext - shift.zext
+  val relExp = Mux(exp.orR, exp, 1.U).zext -& scale - shift.zext
   val nonzero = io.src(30, 0).orR
   val special = exp.andR
   val nan = special && frac.orR
@@ -105,7 +108,7 @@ class SharedFiniteConvert extends Module {
   val parts = Mux(io.e2m1, fp4Parts, Mux(fp6, Mux(e3, fpTable(2, 3), fpTable(3, 1)), intParts))
   val sig = parts(3, 0)
   val decSign = Mux(io.e2m1, io.src(3), Mux(fp6, io.src(5), intSign))
-  val decExp = scale.zext +& parts(7, 4).asSInt
+  val decExp = scale +& parts(7, 4).asSInt
   val decOver = sig.orR && decExp >= 255.S
   val denorm = Cat(sig, 0.U(5.W)) >> (1.S - decExp).asUInt(2, 0)
   val expansion = Mux(decExp < 1.S, Cat(0.U(8.W), denorm(7, 0), 0.U(15.W)),
@@ -113,7 +116,7 @@ class SharedFiniteConvert extends Module {
   val decoded = Mux(badScale, "h7fc00000".U, Cat(decSign,
     Mux(decOver, "h7f800000".U(31.W), Mux(sig.orR, expansion, 0.U))))
   val decodedFlags = Mux(badScale, 16.U, Mux(decOver, 5.U, 0.U))
-  val decode = io.mode(1) || io.mode === 9.U
+  val decode = Mux(io.mode(3), io.mode(0), io.mode(1))
   io.result := RegEnable(Mux(decode, decoded, Mux(io.e2m1 || fp6, fpCode, intCode)), io.fire)
   io.fflags := RegEnable(Mux(decode, decodedFlags, Mux(io.e2m1 || fp6, fpFlags, intFlags)), io.fire)
 }
