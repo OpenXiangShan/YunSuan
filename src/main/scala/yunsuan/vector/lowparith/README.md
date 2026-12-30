@@ -13,9 +13,14 @@ consumers belong to the host.
 
 G32 uses UE8M0 scales for E2M1, signed INT4 (`mxInt4` = q, `mxInt4Q2` = q/4),
 byte-padded FP6 E2M3/E3M2 and FP8 E4M3FN/E5M2. G16 NVFP4 uses E2M1 and
-unsigned E4M3 scales (ignore bit 7). The low nibble comes first. Send all
-beats of one group, masking unused pairs. The exact finite sum rounds to
+unsigned E4M3 scales (ignore bit 7). The low nibble comes first. Send
+`ceil(K/lanes)` beats for the valid K of this group, masking unused pairs.
+Assert `in.bits.last` on the final beat and hold it with the data until
+accepted. The mask alone does not end a group. The exact finite sum rounds to
 FP32, then scale A, scale W and seed are applied in order with FP32 RNE.
+MX can skip both scale rounders only when the input and both intermediate
+products are normal. A finite result plus a zero seed also has a short path.
+Wait for `out.valid`; latency depends on the operands and the beat count.
 For NVFP4 the intermediate products fit exactly. This is a block reduction;
 it need not match an MMA that rounds in a different order.
 

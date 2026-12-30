@@ -130,6 +130,7 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
           d.io.in.bits.a.poke(pack(a.slice(start, start + 8), width).U)
           d.io.in.bits.w.poke(pack(w.slice(start, start + 8), width).U)
           d.io.in.bits.mask.poke(pack(active.slice(start, start + 8).map(b => if (b) 1 else 0), 1).U)
+          d.io.in.bits.last.poke((start == 24).B)
           d.clock.step()
           d.io.in.valid.poke(false.B)
           if (start == 8) d.clock.step(2)
@@ -154,6 +155,52 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
     }
   }
 
+  it should "finish on the accepted last beat and preserve intermediate MX rounding" in {
+    test(new MatrixBlockDot(8)).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
+      d.io.flush.poke(false.B)
+      d.io.out.ready.poke(false.B)
+      d.io.in.valid.poke(false.B)
+      def dot(k: Int, a: Int, w: Int, seed: Float, expected: Float, flags: Int): Int = {
+        d.io.cmd.ready.expect(true.B)
+        d.io.cmd.valid.poke(true.B)
+        d.io.cmd.bits.format.poke(BlockDotFormat.mxInt4)
+        d.io.cmd.bits.seed.poke(bits(seed).U)
+        d.io.cmd.bits.scaleA.poke(a.U)
+        d.io.cmd.bits.scaleW.poke(w.U)
+        d.clock.step()
+        d.io.cmd.valid.poke(false.B)
+        d.io.in.bits.a.poke("h11111111".U)
+        d.io.in.bits.w.poke("h11111111".U)
+        for (offset <- 0 until k by 8) {
+          val last = k - offset <= 8
+          d.io.in.bits.last.poke(last.B)
+          d.io.in.bits.mask.poke(((1 << (k-offset).min(8)) - 1).U)
+          if (last) { d.io.in.valid.poke(false.B); d.clock.step() }
+          d.io.in.valid.poke(true.B)
+          d.io.in.ready.expect(true.B)
+          d.clock.step()
+        }
+        d.io.in.valid.poke(false.B)
+        d.io.in.ready.expect(false.B)
+        var wait = 0
+        while (!d.io.out.valid.peek().litToBoolean && wait < 32) { d.clock.step(); wait += 1 }
+        d.io.out.valid.expect(true.B)
+        d.clock.step(2)
+        d.io.out.bits.data.expect(bits(expected).U)
+        d.io.out.bits.fflags.expect(flags.U)
+        d.io.out.ready.poke(true.B)
+        d.clock.step()
+        d.io.out.ready.poke(false.B)
+        wait
+      }
+      val fast = dot(1, 125, 129, 0f, 1f, 0)
+      for (k <- Seq(8,9,16,17,31,32)) assert(dot(k, 127, 127, -0.0f, k.toFloat, 0) == fast)
+      assert(dot(5, 128, 128, 1f, 21f, 0) == fast + 3)
+      assert(dot(32, 254, 0, 0f, Float.PositiveInfinity, 5) > fast)
+      dot(1, 0, 254, 0f, 1f, 0)
+    }
+  }
+
   it should "discard every in-flight stage on flush before accepting the next block" in {
     test(new MatrixBlockDot(8)).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
       d.io.cmd.valid.poke(false.B)
@@ -175,7 +222,8 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
         d.io.in.bits.a.poke("h11111111".U)
         d.io.in.bits.w.poke("h11111111".U)
         d.io.in.bits.mask.poke("hff".U)
-        for (_ <- 0 until beats) {
+        for (i <- 0 until beats) {
+          d.io.in.bits.last.poke((i == 3).B)
           d.io.in.ready.expect(true.B)
           d.clock.step()
         }
@@ -190,7 +238,9 @@ class MatrixOperandSpec extends AnyFlatSpec with ChiselScalatestTester {
         d.io.out.valid.expect(true.B)
         cycles
       }
-      start(0)
+      // Measure the same nonzero-seed path we interrupt and replay. A
+      // zero seed now bypasses three stages and would leave them untested.
+      start(bits(7.0f))
       send(4)
       val drain = waitResult()
       d.io.out.ready.poke(true.B)

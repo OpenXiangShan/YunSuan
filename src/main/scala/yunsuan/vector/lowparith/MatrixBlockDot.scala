@@ -18,9 +18,11 @@ class BlockDotBeat(val lanes: Int) extends Bundle {
   val a = UInt((8 * lanes).W)
   val w = UInt((8 * lanes).W)
   val mask = UInt(lanes.W)
+  // Assert on the final accepted beat. Holes in a mask do not end a group.
+  val last = Bool()
 }
 
-/** One command owns one group (NVFP4: 16 elements, MX: 32).
+/** One command owns one group (NVFP4: up to 16 elements, MX: up to 32).
   * Masked lanes contribute +0. Flush discards the block, result and flags.
   * Scale multiplies and the final addition each round independently to FP32.
   */
@@ -44,7 +46,6 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
     scaleFirst, scaleSecond, scaleRound, alignSeed, addSeed, normalizeSeed, packSeed, result) = Enum(16)
   val state = RegInit(idle)
   val command = RegEnable(io.cmd.bits, io.cmd.fire)
-  val remaining = Reg(UInt(log2Ceil(32 / lanes + 1).W))
   val total = Reg(SInt(sumBits.W))
   val hasNaN, invalidProduct, positiveInf, negativeInf = Reg(Bool())
   val value = Reg(UInt(32.W))
@@ -56,7 +57,6 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
   io.out.bits.fflags := flags
 
   when(io.cmd.fire) {
-    remaining := Mux(io.cmd.bits.format === BlockDotFormat.nvFp4, ((16 + lanes - 1) / lanes).U, (32 / lanes).U)
     total := 0.S
     hasNaN := false.B
     invalidProduct := false.B
@@ -87,7 +87,7 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
   }
   def validAfter(fire: Bool): Bool = RegNext(fire && !io.flush, false.B)
   val decoded = validAfter(io.in.fire)
-  val lastDecoded = validAfter(io.in.fire && remaining === 1.U)
+  val lastDecoded = validAfter(io.in.fire && io.in.bits.last)
   val exceptional = Wire(Vec(lanes, UInt(4.W)))
   val terms = (0 until lanes).map { i =>
     val (as, a, ax) = operand(io.in.bits.a, i)
@@ -118,8 +118,7 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
     invalidProduct := invalidProduct || ex(2)
     positiveInf := positiveInf || ex(1)
     negativeInf := negativeInf || ex(0)
-    remaining := remaining - 1.U
-    when(remaining === 1.U) { state := drain }
+    when(io.in.bits.last) { state := drain }
   }
   when(summed) { total := total + beatSum }
   when(lastSummed) { state := finishDot }
@@ -166,6 +165,15 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
   val exponent = value(30,23)
   val sig = Cat(exponent.orR, value(22,0))
   val leading = PriorityEncoder(Reverse(sig))
+  // An ordinary FP32 number times a power of two needs no rounding if it
+  // stays normal. Check BOTH intermediate exponents; a tiny or overflowing
+  // first product cannot be recovered by applying the other scale early.
+  val mxDelta = RegEnable((command.scaleA +& command.scaleW).zext - 254.S, state === finishDot)
+  val expA = exponent.zext +& command.scaleA.zext - 127.S
+  val expAW = exponent.zext +& mxDelta
+  def normalExp(e: SInt): Bool = e > 0.S && e < 255.S
+  val exactScales = exponent.orR && !exponent.andR && !command.scaleA.andR &&
+    !command.scaleW.andR && normalExp(expA) && normalExp(expAW)
   val scaleExp = Reg(SInt(11.W))
   val scaleSig = Reg(UInt(24.W))
   val scaleSign = Reg(Bool())
@@ -178,7 +186,10 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
     scaleSign := value(31)
     special := code.andR || !value(30,0).orR || exponent.andR
     specialWord := Mux(code.andR, "h7fc00000".U, value)
-    state := scaleRound
+    when(state === scaleFirst && exactScales) {
+      value := Cat(value(31), expAW.asUInt(7,0), value(22,0))
+      state := alignSeed
+    }.otherwise { state := scaleRound }
   }
 
   def shiftJam(x: UInt, amount: UInt): UInt = {
@@ -231,7 +242,11 @@ class MatrixBlockDot(val lanes: Int = 8) extends Module {
     sumExp := effectiveExp(large)
     bigSig := sigWithGRS(large)
     smallSig := shiftJam(sigWithGRS(small), effectiveExp(large) - effectiveExp(small))
-    state := addSeed
+    // A finite value plus signed zero is exact. Opposite zero signs give +0.
+    when(!seed(30,0).orR && !exponent.andR) {
+      value := Cat(value(31) && (value(30,0).orR || seed(31)), value(30,0))
+      state := result
+    }.otherwise { state := addSeed }
   }
   val sum = Reg(UInt(28.W))
   when(state === addSeed) {
